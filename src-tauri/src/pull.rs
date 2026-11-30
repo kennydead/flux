@@ -267,7 +267,7 @@ async fn pull_api(docker: &Docker, image: &str, tracker: &mut Tracker,
     let before = docker.inspect_image(image).await.ok().and_then(|i| i.id);
     let (name, tag) = split_ref(image);
     // Through our registry when the licence's login is for it (2026-11-23); named back to `image` below.
-    let src = login.map(|l| l.source(image)).unwrap_or_else(|| image.to_string());
+    let src = crate::registry::source_for(image, login);
     let (src_name, _) = split_ref(&src);
     let opts = CreateImageOptionsBuilder::default().from_image(&src_name).tag(&tag).build();
     let creds = login.filter(|_| crate::registry::is_ours(&name)).map(|l| DockerCredentials {
@@ -335,7 +335,7 @@ fn pull_cli(image: &str, login: Option<&crate::registry::Login>) -> Result<bool,
         None => true,
         Some(h) => h.starts_with("unix://") || h.starts_with("npipe://"),
     };
-    let src = login.map(|l| l.source(image)).unwrap_or_else(|| image.to_string());
+    let src = crate::registry::source_for(image, login);
     let temp = match login {
         Some(l) if crate::registry::is_ours(image) && env.config_dir.is_none() && local_endpoint => {
             crate::docker_env::temp_login_config(&l.host, &crate::registry::auth_b64(l))

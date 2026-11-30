@@ -33,6 +33,18 @@ pub const OUR_REGISTRY: &str = "registry.flux-ai.si";
 pub const IMAGE_PREFIX: &str = "registry.flux-ai.si/flux-ai-si/";
 pub const GHCR_PREFIX: &str = "ghcr.io/flux-ai-si/";
 
+/// Where to download `image` from with this login — or without one: GitHub, like the farm (our registry always
+/// wants a login). The image is then given our name (pull.rs).
+pub fn source_for(image: &str, login: Option<&Login>) -> String {
+    match login {
+        Some(l) => l.source(image),
+        None => match image.strip_prefix(IMAGE_PREFIX) {
+            Some(rest) => format!("{GHCR_PREFIX}{rest}"),
+            None => image.to_string(),
+        },
+    }
+}
+
 /// One of the farm's own images (either name).
 pub fn is_ours(image: &str) -> bool {
     image.starts_with(IMAGE_PREFIX) || image.starts_with(GHCR_PREFIX)
@@ -339,6 +351,12 @@ mod tests {
             assert_eq!(l.host, HOST);
             assert_eq!(l.source("registry.flux-ai.si/flux-ai-si/agent:latest"), "ghcr.io/flux-ai-si/agent:latest");
         }
+    }
+
+    #[test]
+    fn without_a_login_our_images_come_from_github() {
+        assert_eq!(source_for("registry.flux-ai.si/flux-ai-si/agent:latest", None), "ghcr.io/flux-ai-si/agent:latest");
+        assert_eq!(source_for("postgres:16-alpine", None), "postgres:16-alpine");
     }
 
     #[test]
