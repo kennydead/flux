@@ -13,7 +13,7 @@ echo ""
 
 docker run --rm -i --platform linux/amd64 --entrypoint="" \
   -v agentfarm_claude-home:/home/agent \
-  ghcr.io/kennydead/claude-agent-farm/agent:latest \
+  registry.flux-ai.si/flux-ai-si/agent:latest \
   claude auth login
 
 echo ""

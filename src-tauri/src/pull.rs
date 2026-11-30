@@ -73,9 +73,11 @@ fn short_name(image: &str) -> String {
 /// token with the licence's login, else anonymous). Blocking.
 fn fetch_remote(image: &str, os: &str, arch: &str, login: Option<&crate::registry::Login>) -> Option<RemoteImage> {
     let (name, tag) = split_ref(image);
-    let repo = name.strip_prefix("ghcr.io/")?;
+    // "flux-ai-si/agent": the same path in our registry and on GitHub.
+    let rest = name.strip_prefix(crate::registry::IMAGE_PREFIX).or_else(|| name.strip_prefix(crate::registry::GHCR_PREFIX))?;
+    let repo = format!("flux-ai-si/{rest}");
     let timeout = Duration::from_secs(8);
-    let mirror = login.filter(|l| l.host != crate::registry::HOST);
+    let mirror = login.filter(|l| l.host == crate::registry::OUR_REGISTRY);
     let (base_host, auth) = if let Some(l) = mirror {
         (l.host.clone(), crate::registry::basic_auth(l))
     } else {
@@ -265,10 +267,10 @@ async fn pull_api(docker: &Docker, image: &str, tracker: &mut Tracker,
     let before = docker.inspect_image(image).await.ok().and_then(|i| i.id);
     let (name, tag) = split_ref(image);
     // Through our registry when the licence's login is for it (2026-11-23); named back to `image` below.
-    let src = login.map(|l| l.source(image)).unwrap_or_else(|| image.to_string());
+    let src = crate::registry::source_for(image, login);
     let (src_name, _) = split_ref(&src);
     let opts = CreateImageOptionsBuilder::default().from_image(&src_name).tag(&tag).build();
-    let creds = login.filter(|_| name.starts_with("ghcr.io/")).map(|l| DockerCredentials {
+    let creds = login.filter(|_| crate::registry::is_ours(&name)).map(|l| DockerCredentials {
         username: Some(l.username.clone()),
         password: Some(l.token.clone()),
         serveraddress: Some(l.host.clone()),
@@ -297,7 +299,7 @@ async fn pull_api(docker: &Docker, image: &str, tracker: &mut Tracker,
         tracker.emit("pulling", &short, false);
     }
     if src != image {
-        // The usual ghcr.io name for everything else (compose, agents); the download name stays, since docker
+        // Our name for everything else (compose, agents); the download name stays, since docker
         // records the digest the update check compares under it.
         let t = TagImageOptionsBuilder::default().repo(&name).tag(&tag).build();
         docker.tag_image(&src, Some(t)).await.map_err(|e| format!("could not name {short}: {e}"))?;
@@ -333,9 +335,9 @@ fn pull_cli(image: &str, login: Option<&crate::registry::Login>) -> Result<bool,
         None => true,
         Some(h) => h.starts_with("unix://") || h.starts_with("npipe://"),
     };
-    let src = login.map(|l| l.source(image)).unwrap_or_else(|| image.to_string());
+    let src = crate::registry::source_for(image, login);
     let temp = match login {
-        Some(l) if image.starts_with("ghcr.io/") && env.config_dir.is_none() && local_endpoint => {
+        Some(l) if crate::registry::is_ours(image) && env.config_dir.is_none() && local_endpoint => {
             crate::docker_env::temp_login_config(&l.host, &crate::registry::auth_b64(l))
         }
         _ => None,
@@ -352,7 +354,7 @@ fn pull_cli(image: &str, login: Option<&crate::registry::Login>) -> Result<bool,
     }
     let output = output.map_err(|e| format!("Failed to pull {image}: {e}"))?;
     if output.status.success() && src != image {
-        // Our registry's copy: also give it the usual ghcr.io name (see pull_api).
+        // A download from GitHub: also give it our name (see pull_api).
         let tagged = crate::docker_command().args(["tag", &src, image]).output()
             .map_err(|e| format!("Failed to name {image}: {e}"))?;
         if !tagged.status.success() {
@@ -459,7 +461,7 @@ pub async fn pull_images(app: Option<AppHandle>, images: Vec<String>) -> Result<
                 let mut r = pull_api(d, img, &mut tracker, login.as_ref()).await;
                 // ghcr.io turned the login down (rotated token): ask the license server again, then pull
                 // anonymously (fine while the images are public) — never stay stuck on a dead login.
-                if matches!(&r, Err(e) if is_auth_error(e)) && login.is_some() && img.starts_with("ghcr.io/") {
+                if matches!(&r, Err(e) if is_auth_error(e)) && login.is_some() && crate::registry::is_ours(img) {
                     let old = login.clone();
                     let fresh = tauri::async_runtime::spawn_blocking(crate::registry::refresh).await.ok().flatten();
                     if fresh.is_some() && fresh != old {
@@ -492,7 +494,7 @@ pub async fn pull_images(app: Option<AppHandle>, images: Vec<String>) -> Result<
                 let mut r = tauri::async_runtime::spawn_blocking(move || pull_cli(&img2, login2.as_ref()))
                     .await
                     .map_err(|e| e.to_string())?;
-                if matches!(&r, Err(e) if is_auth_error(e)) && login.is_some() && img.starts_with("ghcr.io/")
+                if matches!(&r, Err(e) if is_auth_error(e)) && login.is_some() && crate::registry::is_ours(img)
                     && crate::registry::server_reached() {
                     eprintln!("[flux] the registry login was refused; pulling {img} without it");
                     let _ = tauri::async_runtime::spawn_blocking(crate::registry::forget).await;
@@ -530,8 +532,8 @@ mod tests {
     #[test]
     fn splits_refs() {
         assert_eq!(
-            split_ref("ghcr.io/kennydead/claude-agent-farm/agent:staging"),
-            ("ghcr.io/kennydead/claude-agent-farm/agent".into(), "staging".into())
+            split_ref("registry.flux-ai.si/flux-ai-si/agent:staging"),
+            ("registry.flux-ai.si/flux-ai-si/agent".into(), "staging".into())
         );
         assert_eq!(split_ref("localhost:5000/x"), ("localhost:5000/x".into(), "latest".into()));
         assert_eq!(short_name("ghcr.io/a/b/dashboard-backend:latest"), "dashboard-backend");
@@ -573,17 +575,17 @@ mod tests {
     }
 
     /// Live, read-only: the saved license key gets a login from the license server, and that login
-    /// reads the agent image's manifest on ghcr.io. No docker login, nothing written.
+    /// reads the agent image's manifest through our registry. No docker login, nothing written.
     #[test]
     #[ignore]
     fn the_license_login_reads_the_manifests() {
         let key = std::fs::read_to_string(crate::farm_dir().join("logs").join("license_key.txt")).expect("saved key");
         let res = ureq::post(crate::LICENSE_ENDPOINT)
-            .send_json(serde_json::json!({ "key": key.trim() }))
+            .send_json(serde_json::json!({ "key": key.trim(), "registry": 2 }))
             .expect("license server");
         let login = crate::registry::from_answer(&res.into_json().expect("json")).expect("a login in the answer");
         eprintln!("login for {}", login.username);
-        let r = fetch_remote("ghcr.io/kennydead/claude-agent-farm/agent:latest", "linux", "arm64", Some(&login))
+        let r = fetch_remote("registry.flux-ai.si/flux-ai-si/agent:latest", "linux", "arm64", Some(&login))
             .expect("manifest read with the login");
         eprintln!("agent:latest layers {} total {} MB", r.layers.len(), r.layers.iter().map(|l| l.1).sum::<u64>() / 1_000_000);
     }
@@ -597,7 +599,7 @@ mod tests {
             let v = d.version().await.expect("version");
             eprintln!("daemon {:?}/{:?} api {:?}", v.os, v.arch, v.api_version);
             let r = tauri::async_runtime::spawn_blocking(|| {
-                fetch_remote("ghcr.io/kennydead/claude-agent-farm/agent:latest", "linux", "arm64", None)
+                fetch_remote("registry.flux-ai.si/flux-ai-si/agent:latest", "linux", "arm64", None)
             }).await.unwrap().expect("manifest");
             eprintln!("agent:latest layers {} total {} MB", r.layers.len(), r.layers.iter().map(|l| l.1).sum::<u64>() / 1_000_000);
         });
