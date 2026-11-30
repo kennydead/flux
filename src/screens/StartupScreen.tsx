@@ -58,7 +58,7 @@ export default function StartupScreen({ onReady, onResetSetup }: Props) {
     try {
       // The agent image for the farm's channel (pull_farm_images pulls all three in Rust)
       const version = await invoke<string>("get_farm_version");
-      const agentImage = `ghcr.io/kennydead/claude-agent-farm/agent:${version}`;
+      const agentImage = `registry.flux-ai.si/flux-ai-si/agent:${version}`;
 
       // 1. Verify Docker is running
       set("docker", "active");

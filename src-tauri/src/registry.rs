@@ -27,6 +27,16 @@ pub const HOST: &str = "ghcr.io";
 /// Our registry, the only other place Flux downloads from (owner 2026-11-23): a licence answer naming any other
 /// host is ignored, so even a fake licence server can't send downloads elsewhere. Moving the registry = a Flux release.
 pub const OUR_REGISTRY: &str = "registry.flux-ai.si";
+/// The farm's images on a computer are called IMAGE_PREFIX<name> (owner 2026-11-30: neutral names under the company
+/// account). Our registry mirrors GitHub's GHCR_PREFIX<name>; with an older licence server's GitHub login they come
+/// from there and get our name.
+pub const IMAGE_PREFIX: &str = "registry.flux-ai.si/flux-ai-si/";
+pub const GHCR_PREFIX: &str = "ghcr.io/flux-ai-si/";
+
+/// One of the farm's own images (either name).
+pub fn is_ours(image: &str) -> bool {
+    image.starts_with(IMAGE_PREFIX) || image.starts_with(GHCR_PREFIX)
+}
 const FRESH_FOR: Duration = Duration::from_secs(30 * 60);
 const SAVED: &str = "registry-login.json";
 /// How long a saved login stands in for the license server (a blocked server must not keep a revoked
@@ -42,10 +52,11 @@ pub struct Login {
 }
 
 impl Login {
-    /// Where to download a ghcr.io image from: our registry's copy when the login is for it, else the image itself.
+    /// Where to download one of our images from: our registry when the login is for it (the image already has
+    /// that name), else GitHub (then given our name, pull.rs).
     pub fn source(&self, image: &str) -> String {
-        match image.strip_prefix("ghcr.io/") {
-            Some(rest) if self.host != HOST => format!("{}/{rest}", self.host),
+        match image.strip_prefix(IMAGE_PREFIX) {
+            Some(rest) if self.host != OUR_REGISTRY => format!("{GHCR_PREFIX}{rest}"),
             _ => image.to_string(),
         }
     }
@@ -312,7 +323,7 @@ mod tests {
                                                                   "username": "lic-0123", "token": "t"}});
         let l = from_answer(&body).unwrap();
         assert_eq!(l.host, "registry.flux-ai.si");
-        assert_eq!(l.source("ghcr.io/kennydead/claude-agent-farm/agent:latest"), "registry.flux-ai.si/kennydead/claude-agent-farm/agent:latest");
+        assert_eq!(l.source("registry.flux-ai.si/flux-ai-si/agent:latest"), "registry.flux-ai.si/flux-ai-si/agent:latest");
         assert_eq!(l.source("postgres:16-alpine"), "postgres:16-alpine");
     }
 
@@ -326,7 +337,7 @@ mod tests {
         ] {
             let l = from_answer(&serde_json::json!({"valid": true, "registry": reg})).unwrap();
             assert_eq!(l.host, HOST);
-            assert_eq!(l.source("ghcr.io/kennydead/claude-agent-farm/agent:latest"), "ghcr.io/kennydead/claude-agent-farm/agent:latest");
+            assert_eq!(l.source("registry.flux-ai.si/flux-ai-si/agent:latest"), "ghcr.io/flux-ai-si/agent:latest");
         }
     }
 

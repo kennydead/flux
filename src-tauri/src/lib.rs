@@ -13,7 +13,8 @@ mod keep_awake;
 mod machine_id;
 
 const FARM_VERSION: &str = "latest";
-const IMAGE_REGISTRY: &str = "ghcr.io/kennydead/claude-agent-farm";
+/// Our names for the farm's images (owner 2026-11-30: neutral, nothing personal visible): registry::IMAGE_PREFIX.
+const IMAGE_REGISTRY: &str = "registry.flux-ai.si/flux-ai-si";
 /// The farm's compose project. Farms installed before 2026-10-16 ran as `claudeagentfarm`; Flux moves
 /// them to `agentfarm` once (migrate_farm_names) before starting the farm under the new name.
 const FARM_PROJECT: &str = "agentfarm";
