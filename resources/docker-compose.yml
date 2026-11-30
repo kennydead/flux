@@ -17,7 +17,7 @@ services:
     restart: unless-stopped
 
   dashboard-backend:
-    image: ghcr.io/kennydead/claude-agent-farm/dashboard-backend:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/dashboard-backend:${FARM_CHANNEL:-latest}
     # Linux Docker Engine does not provide host.docker.internal (Docker Desktop does); the backend
     # reaches published preview ports through it (routers/specs.py _preview_answers). Harmless elsewhere.
     extra_hosts:
@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
 
   dashboard-frontend:
-    image: ghcr.io/kennydead/claude-agent-farm/dashboard-frontend:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/dashboard-frontend:${FARM_CHANNEL:-latest}
     ports:
       # This computer only, unless Settings → "Access from other devices" sets FARM_LISTEN_ADDRESS
       # (in .env) to 0.0.0.0 — which also requires the dashboard login.
@@ -63,7 +63,7 @@ services:
     restart: unless-stopped
 
   coder:
-    image: ghcr.io/kennydead/claude-agent-farm/agent:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/agent:${FARM_CHANNEL:-latest}
     env_file: .env
     environment:
       AGENT_MODE: coder
@@ -78,7 +78,7 @@ services:
     restart: unless-stopped
 
   reviewer:
-    image: ghcr.io/kennydead/claude-agent-farm/agent:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/agent:${FARM_CHANNEL:-latest}
     env_file: .env
     environment:
       AGENT_MODE: reviewer
@@ -94,7 +94,7 @@ services:
     restart: unless-stopped
 
   planner:
-    image: ghcr.io/kennydead/claude-agent-farm/agent:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/agent:${FARM_CHANNEL:-latest}
     env_file: .env
     environment:
       AGENT_MODE: planner
@@ -108,7 +108,7 @@ services:
     restart: unless-stopped
 
   auditor:
-    image: ghcr.io/kennydead/claude-agent-farm/agent:${FARM_CHANNEL:-latest}
+    image: registry.flux-ai.si/flux-ai-si/agent:${FARM_CHANNEL:-latest}
     env_file: .env
     environment:
       AGENT_MODE: auditor

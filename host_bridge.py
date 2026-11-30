@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 PORT = 8092
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 SYSTEM = platform.system()
-IMAGE = "ghcr.io/kennydead/claude-agent-farm/agent:latest"
+IMAGE = "registry.flux-ai.si/flux-ai-si/agent:latest"
 
 try:
     with open("/proc/version") as f:

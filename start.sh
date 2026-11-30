@@ -64,16 +64,18 @@ pull_anonymously() {
 
 echo "Pulling latest images..."
 for img in agent dashboard-backend dashboard-frontend; do
-    ref="ghcr.io/kennydead/claude-agent-farm/$img:latest"
+    ref="registry.flux-ai.si/flux-ai-si/$img:latest"
     if [ -n "${REGISTRY_HOST:-}" ] && [ "$REGISTRY_HOST" != "ghcr.io" ]; then
-        # From our registry's copy, then named as the compose file expects.
-        src="$REGISTRY_HOST/kennydead/claude-agent-farm/$img:latest"
-        docker pull "$src" && docker tag "$src" "$ref" && continue
+        # Our registry, with this licence's own login: the image already has the name the compose file expects.
+        docker pull "$ref" && continue
         echo "Could not download the farm's images from the Flux AI registry (see the message above)."
         echo "Check the internet connection, that Docker is running, and that the license is active."
         exit 1
     fi
-    docker pull "$ref" || pull_anonymously "$ref" || {
+    # An older licence server's GitHub login: from GitHub, then given our name.
+    src="ghcr.io/flux-ai-si/$img:latest"
+    { docker pull "$src" || pull_anonymously "$src"; } && docker tag "$src" "$ref" && continue
+    false || {
         echo "Could not download the farm's images (see the message above)."
         echo "Check the internet connection and that Docker is running. The images need a valid license key:"
         echo "  LICENSE_KEY=<your key> ./start.sh"
@@ -82,10 +84,10 @@ for img in agent dashboard-backend dashboard-frontend; do
 done
 
 echo "Tagging images..."
-docker tag ghcr.io/kennydead/claude-agent-farm/agent:latest agentfarm-coder
-docker tag ghcr.io/kennydead/claude-agent-farm/agent:latest agentfarm-reviewer
-docker tag ghcr.io/kennydead/claude-agent-farm/agent:latest agentfarm-planner
-docker tag ghcr.io/kennydead/claude-agent-farm/agent:latest agentfarm-auditor
+docker tag registry.flux-ai.si/flux-ai-si/agent:latest agentfarm-coder
+docker tag registry.flux-ai.si/flux-ai-si/agent:latest agentfarm-reviewer
+docker tag registry.flux-ai.si/flux-ai-si/agent:latest agentfarm-planner
+docker tag registry.flux-ai.si/flux-ai-si/agent:latest agentfarm-auditor
 
 docker compose up -d dashboard-db dashboard-backend dashboard-frontend
 
