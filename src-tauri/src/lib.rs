@@ -20,10 +20,6 @@ const IMAGE_REGISTRY: &str = "registry.flux-ai.si/flux-ai-si";
 const FARM_PROJECT: &str = "agentfarm";
 const LEGACY_PROJECT: &str = "claudeagentfarm";
 
-fn agent_image() -> String {
-    format!("{}/agent:{}", IMAGE_REGISTRY, farm_channel())
-}
-
 /// Release channel for farm images: FARM_CHANNEL from ~/farm/.env, or "latest".
 /// Same contract as the farm's own self-updater — staging installs opt in by
 /// setting FARM_CHANNEL=staging there.
@@ -59,9 +55,20 @@ fn augmented_path() -> String {
     }
     #[cfg(not(windows))]
     {
-        let extras = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-        if current.is_empty() { extras.to_string() } else { format!("{extras}:{current}") }
+        let mut extras = String::from("/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        // Docker Desktop's "User" install (no admin rights) puts docker and its credential helpers in
+        // ~/.docker/bin only (audit 2026-11-30: Flux then showed "Install Docker Desktop" forever).
+        if let Some(d) = user_docker_bin_dir() {
+            extras.push(':');
+            extras.push_str(&d.to_string_lossy());
+        }
+        if current.is_empty() { extras } else { format!("{extras}:{current}") }
     }
+}
+
+#[cfg(not(windows))]
+fn user_docker_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".docker").join("bin"))
 }
 
 // On Mac, GUI apps may not inherit PATH — check known Docker Desktop locations
@@ -71,6 +78,11 @@ fn docker_bin() -> String {
         if std::path::Path::new(path).exists() {
             return path.to_string();
         }
+    }
+    // Docker Desktop's "User" install (audit 2026-11-30).
+    #[cfg(target_os = "macos")]
+    if let Some(p) = user_docker_bin_dir().map(|d| d.join("docker")).filter(|p| p.exists()) {
+        return p.to_string_lossy().into_owned();
     }
     "docker".to_string()
 }
@@ -200,7 +212,26 @@ fn save_license_key(key: String) -> Result<(), String> {
     let logs = farm_dir().join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     machine_id::write_machine_file();   // before the farm's first start takes a seat with it
-    std::fs::write(logs.join("license_key.txt"), key.trim()).map_err(|e| e.to_string())
+    // Owner-only and atomic (audit 2026-11-30: it was written world-readable, in place).
+    docker_env::write_private(&logs.join("license_key.txt"), key.trim()).map_err(|e| e.to_string())
+}
+
+/// Write the farm's .env (it holds DASHBOARD_SECRET_KEY, tokens): owner-only (audit 2026-11-30).
+/// A NEW file goes through write_private (atomic, 0600). An EXISTING one is rewritten in place and
+/// then narrowed to 0600: the running backend bind-mounts this one file (./.env:/farm/.env) and
+/// saves its settings into it, so a rename would leave the container writing to the old, orphaned
+/// inode until the next recreate — and those settings would be lost.
+fn write_env_file(env_path: &std::path::Path, content: &str) -> Result<(), String> {
+    if !env_path.exists() {
+        return docker_env::write_private(env_path, content).map_err(|e| e.to_string());
+    }
+    std::fs::write(env_path, content).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(env_path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Append `KEY=value` to the env file if no line with that key exists.
@@ -214,7 +245,7 @@ fn ensure_env_var(env_path: &std::path::Path, key: &str, value: &str) -> Result<
         new_content.push('\n');
     }
     new_content.push_str(&format!("{key}={value}\n"));
-    std::fs::write(env_path, new_content).map_err(|e| e.to_string())
+    write_env_file(env_path, &new_content)
 }
 
 /// 64 hex chars from the OS RNG (no extra crate: SystemTime + getrandom via /dev/urandom
@@ -234,6 +265,25 @@ fn random_hex_key() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// This Flux's bundled resources folder, remembered at startup for paths that have no AppHandle
+/// (recreate_dashboard runs from the host bridge, the tray and the deferred-update path).
+static RESOURCE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Copy the bundled docker-compose.yml and host_bridge.py into ~/farm (the files this Flux was
+/// built with: image names, services, mounts).
+fn refresh_bundled_files(resource_dir: &std::path::Path) -> Result<(), String> {
+    let farm = farm_dir();
+    for filename in &["docker-compose.yml", "host_bridge.py"] {
+        let src = resource_dir.join(filename);
+        let dst = farm.join(filename);
+        if src.exists() {
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("Failed to copy {filename}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn extract_resources(app: AppHandle) -> Result<String, String> {
     let farm = farm_dir();
@@ -241,7 +291,7 @@ async fn extract_resources(app: AppHandle) -> Result<String, String> {
     std::fs::create_dir_all(farm.join("planning-workspace")).map_err(|e| e.to_string())?;
 
     if !farm.join(".env").exists() {
-        std::fs::write(farm.join(".env"), "").map_err(|e| e.to_string())?;
+        write_env_file(&farm.join(".env"), "")?;
     }
     if !farm.join("config.yml").exists() {
         std::fs::write(farm.join("config.yml"), "\
@@ -257,14 +307,7 @@ dashboard:\n\
     }
 
     let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
-    for filename in &["docker-compose.yml", "host_bridge.py"] {
-        let src = resource_dir.join(filename);
-        let dst = farm.join(filename);
-        if src.exists() {
-            std::fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed to copy {filename}: {e}"))?;
-        }
-    }
+    refresh_bundled_files(&resource_dir)?;
 
     // GUI-launched processes have no shell PWD, which docker-compose variable
     // substitution relied on — persist the farm dir so ${COMPOSE_PROJECT_DIR}
@@ -453,18 +496,6 @@ fn docker_out(args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// The project of the farm that is installed right now (its network exists): `agentfarm`, or
-/// `claudeagentfarm` while an old stack still runs un-migrated (e.g. the update was deferred).
-fn farm_project() -> &'static str {
-    if docker_ok(&["network", "inspect", &format!("{FARM_PROJECT}_default")]) {
-        FARM_PROJECT
-    } else if docker_ok(&["network", "inspect", &format!("{LEGACY_PROJECT}_default")]) {
-        LEGACY_PROJECT
-    } else {
-        FARM_PROJECT
-    }
-}
-
 /// Containers of the old-name farm: those with its compose label (stack, agents, previews) AND
 /// those the old backend started without one that mount its volumes — the `farm-auth` login
 /// container and plan / Vibe sessions (they hold the Claude login volume open during the copy).
@@ -614,6 +645,12 @@ async fn farm_update_pending() -> bool {
 /// Recreate the dashboard stack so freshly pulled images take effect. --force-recreate: a plain
 /// `up -d` does not reliably replace a running container after its image changed.
 fn recreate_dashboard() -> Result<(), String> {
+    // The compose file on disk may be an older Flux's (only StartupScreen's extract_resources used
+    // to refresh it): Flux installed while the farm kept running, then an update from the dashboard,
+    // the tray or the deferred path recreated the stack on the OLD image names (audit 2026-11-30).
+    if let Some(dir) = RESOURCE_DIR.get() {
+        refresh_bundled_files(dir)?;
+    }
     migrate_farm_names_blocking()?;
     let farm = farm_dir();
     let compose_file = farm.join("docker-compose.yml").to_string_lossy().into_owned();
@@ -632,14 +669,38 @@ fn recreate_dashboard() -> Result<(), String> {
     }
 }
 
-/// Install a downloaded farm update (the deferred-until-idle path).
+/// Install a downloaded farm update (the deferred-until-idle path). Ok(false) = another farm update
+/// (bridge / tray) is running right now: nothing was done, try again on the next tick. It takes the
+/// same FARM_UPDATE_RUNNING flag as run_farm_update — without it both could run compose up at once
+/// (audit 2026-11-30).
 #[tauri::command]
-async fn apply_farm_update() -> Result<(), String> {
-    let res = tauri::async_runtime::spawn_blocking(recreate_dashboard)
-        .await
-        .map_err(|e| e.to_string())?;
+async fn apply_farm_update() -> Result<bool, String> {
+    use std::sync::atomic::Ordering;
+    if FARM_UPDATE_RUNNING.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let res = tauri::async_runtime::spawn_blocking(recreate_dashboard).await;
+    FARM_UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    let res = res.map_err(|e| e.to_string())?;
     updates::clear_cache();
-    res
+    res.map(|()| true)
+}
+
+/// Are the farm's images already on this computer (the channel's and the :latest tags compose
+/// starts)? Lets a stopped farm start offline when the update check can't reach the registry
+/// (audit 2026-11-30).
+#[tauri::command]
+async fn farm_images_present() -> bool {
+    tauri::async_runtime::spawn_blocking(|| {
+        let channel = farm_channel();
+        let mut refs = farm_image_refs(&channel);
+        refs.extend(farm_image_refs("latest"));
+        refs.sort();
+        refs.dedup();
+        refs.iter().all(|r| docker_ok(&["image", "inspect", "--format", "{{.Id}}", r]))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -675,26 +736,6 @@ async fn stop_farm() -> Result<(), String> {
             .output();
         legacy_down(&compose_file);
     }).await.map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn soft_reset() -> Result<(), String> {
-    let farm = farm_dir();
-
-    // Stop running containers — preserve all volumes (credentials + database)
-    let compose_file = farm.join("docker-compose.yml").to_string_lossy().into_owned();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let _ = docker_command()
-            .args(["compose", "-f", &compose_file, "down"])
-            .output();
-        legacy_down(&compose_file);
-    }).await;
-
-    // Remove farm directory (clears setup_complete flag and old scripts)
-    let _ = std::fs::remove_dir_all(&farm);
-    registry::forget();   // the image login belongs to the license that was just removed
-
     Ok(())
 }
 
@@ -876,28 +917,104 @@ fn local_hostname() -> Option<String> {
 /// Origins allowed to drive the host bridge: the dashboard (in Flux's frame or a browser tab) and
 /// Flux itself. A browser always sends Origin on these cross-origin POSTs, so any other website is
 /// refused (audit 2026-10-15: with `Access-Control-Allow-Origin: *` any page the user visited
-/// could reach /open-terminal and /open-discuss, which build shell commands). Local programs send
-/// no Origin and are allowed — they can run commands anyway.
+/// could reach /open-terminal, which builds a shell command).
 const BRIDGE_ORIGINS: [&str; 5] = [
     "http://localhost:5174", "http://127.0.0.1:5174",
     "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
 ];
 
-fn bridge_origin(req: &tiny_http::Request) -> Result<Option<String>, ()> {
-    match req.headers().iter().find(|h| h.field.equiv("Origin")) {
-        None => Ok(None),
-        Some(h) => {
-            let o = h.value.as_str();
-            if BRIDGE_ORIGINS.contains(&o) { Ok(Some(o.to_string())) } else { Err(()) }
+/// Header carrying the per-launch bridge secret. Flux hands it to the dashboard in its frame on
+/// request (postMessage {source:"agent-farm", type:"bridge-token"} → {source:"flux",
+/// type:"bridge-token", token}). A custom header also forces a CORS preflight from any browser.
+const BRIDGE_TOKEN_HEADER: &str = "X-Flux-Bridge-Token";
+
+/// A fresh secret every launch: only this Flux's own window (and the dashboard frame it hands it
+/// to) knows it — not other websites, not agent / preview containers that reach the bridge
+/// through host.docker.internal:8092.
+fn bridge_secret() -> &'static str {
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SECRET.get_or_init(random_hex_key)
+}
+
+/// The dashboard in Flux's frame asks for the bridge secret (RunningScreen.tsx).
+#[tauri::command]
+fn bridge_token() -> String {
+    bridge_secret().to_string()
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum BridgeRoute {
+    Preflight,
+    Health,
+    UpdateStatus,
+    OpenTerminal,
+    UpdateFarm,
+    UpdateApp,
+}
+
+/// What a bridge request says about itself (header values as sent; None = header absent).
+struct BridgeRequest<'a> {
+    method: &'a str,
+    url: &'a str,
+    origin: Option<&'a str>,
+    content_type: Option<&'a str>,
+    token: Option<&'a str>,
+}
+
+/// Compare without stopping at the first different byte (the secret must not leak by timing).
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Which endpoint a request may reach, or (status, error). Audit 2026-11-30: endpoints were matched
+/// by URL only and a request WITHOUT an Origin was trusted — a browser sends none on a no-cors GET
+/// (<img src="http://127.0.0.1:8092/update-farm">) and agent / preview containers reach the bridge
+/// through host.docker.internal. Now:
+///  - GET only for read-only endpoints (/health, /update-status);
+///  - actions (/open-terminal, /update-farm, /update-app) need POST + Content-Type: application/json
+///    (a browser can't send that cross-origin without a CORS preflight) AND either the per-launch
+///    secret header or an allowed dashboard Origin. The Origin route keeps today's dashboard
+///    working until it sends the secret; a request with neither is refused.
+fn bridge_route(r: &BridgeRequest, secret: &str) -> Result<BridgeRoute, (u16, &'static str)> {
+    if let Some(o) = r.origin {
+        if !BRIDGE_ORIGINS.contains(&o) {
+            return Err((403, "forbidden origin"));
         }
+    }
+    let path = r.url.split('?').next().unwrap_or("");
+    let (route, is_action) = match path {
+        "/health" => (BridgeRoute::Health, false),
+        "/update-status" => (BridgeRoute::UpdateStatus, false),
+        "/open-terminal" => (BridgeRoute::OpenTerminal, true),
+        "/update-farm" => (BridgeRoute::UpdateFarm, true),
+        "/update-app" => (BridgeRoute::UpdateApp, true),
+        _ => return Err((404, "not found")),
+    };
+    if r.method.eq_ignore_ascii_case("OPTIONS") {
+        return Ok(BridgeRoute::Preflight);
+    }
+    if !is_action {
+        return if r.method.eq_ignore_ascii_case("GET") { Ok(route) } else { Err((405, "method not allowed")) };
+    }
+    if !r.method.eq_ignore_ascii_case("POST") {
+        return Err((405, "method not allowed"));
+    }
+    let json = r.content_type
+        .and_then(|c| c.split(';').next())
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err((415, "Content-Type must be application/json"));
+    }
+    let token_ok = r.token.is_some_and(|t| same_secret(t, secret));
+    if token_ok || r.origin.is_some() {
+        Ok(route)
+    } else {
+        Err((403, "missing bridge token"))
     }
 }
 
-/// A farm project id is a UUID; anything else never reaches a command line.
-fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.chars().enumerate().all(|(i, c)| {
-        if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() }
-    })
+fn header_value<'a>(req: &'a tiny_http::Request, name: &'static str) -> Option<&'a str> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
 }
 
 /// POSIX single-quoting: the shell expands nothing inside '…' ('\'' closes, escapes, reopens).
@@ -934,70 +1051,6 @@ fn open_folder_in_terminal(path: &str) {
         let _ = std::process::Command::new("cmd.exe")
             .args(["/c", "start", "Project Terminal", "/d", &native, "cmd"])
             .spawn();
-    }
-}
-
-fn open_discuss_terminal(farm: &std::path::Path, project_id: &str) {
-    let image = agent_image();
-    let workspace = farm.join("planning-workspace");
-    let _ = std::fs::create_dir_all(&workspace);
-
-    let project = farm_project();
-    let mut docker_args: Vec<String> = vec![
-        "docker".into(), "run".into(), "-it".into(), "--rm".into(),
-        "--platform".into(), "linux/amd64".into(),
-        "--network".into(), format!("{project}_default"),
-        "-e".into(), "DASHBOARD_URL=http://dashboard-backend:8090".into(),
-        "-v".into(), format!("{project}_claude-home:/home/agent"),
-        "-v".into(), format!("{}:/planning-workspace", workspace.to_string_lossy()),
-        "-v".into(), format!("{}:/app/config.yml", farm.join("config.yml").to_string_lossy()),
-    ];
-    if !project_id.is_empty() && is_uuid(project_id) {
-        docker_args.push("-e".into());
-        docker_args.push(format!("DASHBOARD_PROJECT_ID={project_id}"));
-    }
-    docker_args.push(image);
-    docker_args.push("python".into());
-    docker_args.push("-m".into());
-    docker_args.push("agent.discuss".into());
-
-    #[cfg(target_os = "macos")]
-    {
-        let cmd = docker_args.iter().map(|a| {
-            if a.contains(' ') || a.contains(':') { format!("\"{a}\"") } else { a.clone() }
-        }).collect::<Vec<_>>().join(" ");
-        let safe = cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "tell application \"Terminal\" to activate\ntell application \"Terminal\" to do script \"{safe}\""
-        );
-        let _ = silent_command("osascript").args(["-e", &script]).spawn();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let bat_path = farm.join("discuss.bat");
-        let line = docker_args.join(" ");
-        let bat_content = format!("@echo off\n{line}\npause\n");
-        let ps1_content = format!("Invoke-Expression '{}'\nRead-Host 'Press Enter to close'", line.replace('\'', "''"));
-        let bat = bat_path.to_string_lossy().into_owned();
-        let ps1_path = farm.join("discuss.ps1");
-        let _ = std::fs::write(&bat_path, bat_content);
-        let _ = std::fs::write(&ps1_path, ps1_content);
-        let ps1 = ps1_path.to_string_lossy().into_owned();
-        // Use a visible window — do NOT use silent_command here
-        let opened = std::process::Command::new("wt.exe")
-            .args(["powershell.exe", "-NoExit", "-File", &ps1])
-            .spawn()
-            .is_ok()
-            || std::process::Command::new("powershell.exe")
-                .args(["-NoExit", "-File", &ps1])
-                .spawn()
-                .is_ok();
-        if !opened {
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/c", "start", "Farm Discuss", "cmd", "/k", &bat])
-                .spawn();
-        }
     }
 }
 
@@ -1108,90 +1161,76 @@ async fn update_farm_now(app: AppHandle, now: bool) -> Result<Option<String>, St
 
 #[tauri::command]
 fn start_host_bridge(app: AppHandle) {
-    let farm = farm_dir();
     std::thread::spawn(move || {
         let server = match tiny_http::Server::http("127.0.0.1:8092") {
             Ok(s) => s,
             Err(_) => return,
         };
+        let secret = bridge_secret();
         loop {
-            if let Ok(mut req) = server.recv() {
-                let origin = match bridge_origin(&req) {
-                    Ok(o) => o,
-                    Err(()) => {
-                        let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"forbidden origin\"}")
-                            .with_status_code(403));
-                        continue;
-                    }
-                };
-                let is_options = *req.method() == tiny_http::Method::Options;
-                let is_discuss = req.url() == "/open-discuss";
+            let Ok(mut req) = server.recv() else { continue };
+            let method = req.method().as_str().to_string();
+            let url = req.url().to_string();
+            let origin = header_value(&req, "Origin").map(String::from);
+            let route = bridge_route(&BridgeRequest {
+                method: &method,
+                url: &url,
+                origin: origin.as_deref(),
+                content_type: header_value(&req, "Content-Type"),
+                token: header_value(&req, BRIDGE_TOKEN_HEADER),
+            }, secret);
+            // CORS headers only for an allowed Origin (a refused one gets none, so its page can't
+            // even read the error).
+            let cors_origin = origin.filter(|o| BRIDGE_ORIGINS.contains(&o.as_str()));
 
-                let is_open_terminal = req.url() == "/open-terminal";
-                let is_update = req.url() == "/update-farm";
-                // One "Flux update" for the dashboard: what's new (app and/or images), and installing a
-                // new Flux app without stopping the farm (updates.rs).
-                let is_update_status = req.url().split('?').next() == Some("/update-status");
-                let is_update_app = req.url() == "/update-app";
-
-                let mut body = String::new();
-                if (is_discuss || is_open_terminal || is_update || is_update_app) && !is_options {
-                    let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
-                }
-                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-
-                let project_id = if is_discuss && !is_options {
-                    parsed["projectId"].as_str().filter(|s| is_uuid(s)).map(String::from).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-
-                if is_discuss && !is_options {
-                    open_discuss_terminal(&farm, &project_id);
-                }
-
-                if is_open_terminal && !is_options {
-                    if let Some(path) = parsed["path"].as_str() {
-                        open_folder_in_terminal(path);
-                    }
-                }
-
-                // Body reported back for /update-farm so the dashboard can show success/failure.
-                let mut resp_body = String::from("{\"ok\":true}");
-                let mut status = if is_options { 204u16 } else { 200u16 };
-                let now = parsed["now"].as_bool() == Some(true);
-                if is_update && !is_options {
-                    let (code, body) = run_farm_update(&app, now);
-                    status = code;
-                    resp_body = body;
-                }
-                if is_update_status && !is_options {
-                    let refresh = req.url().contains("refresh=1");
+            let (status, resp_body) = match route {
+                Err((code, msg)) => (code, serde_json::json!({ "ok": false, "error": msg }).to_string()),
+                Ok(BridgeRoute::Preflight) => (204u16, String::new()),
+                Ok(BridgeRoute::Health) => (200, "{\"ok\":true}".to_string()),
+                // One "Flux update" for the dashboard: what's new (app and/or images).
+                Ok(BridgeRoute::UpdateStatus) => {
+                    let refresh = url.contains("refresh=1");
                     let st = tauri::async_runtime::block_on(updates::status(&app, refresh));
-                    resp_body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    (200, serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
                 }
-                if is_update_app && !is_options {
-                    match tauri::async_runtime::block_on(updates::start_app_update(&app, now)) {
-                        Ok(true) => { status = 202; resp_body = "{\"ok\":true,\"status\":\"installing\"}".into(); }
-                        Ok(false) => { resp_body = "{\"ok\":true,\"status\":\"up_to_date\"}".into(); }
-                        Err(e) => {
-                            status = 500;
-                            resp_body = serde_json::json!({ "ok": false, "error": e.chars().take(400).collect::<String>() }).to_string();
+                Ok(action) => {
+                    let mut body = String::new();
+                    let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let now = parsed["now"].as_bool() == Some(true);
+                    match action {
+                        BridgeRoute::OpenTerminal => {
+                            if let Some(path) = parsed["path"].as_str() {
+                                open_folder_in_terminal(path);
+                            }
+                            (200, "{\"ok\":true}".to_string())
                         }
+                        // Body reported back so the dashboard can show success/failure.
+                        BridgeRoute::UpdateFarm => run_farm_update(&app, now),
+                        // Installing a new Flux app without stopping the farm (updates.rs).
+                        BridgeRoute::UpdateApp => {
+                            match tauri::async_runtime::block_on(updates::start_app_update(&app, now)) {
+                                Ok(true) => (202, "{\"ok\":true,\"status\":\"installing\"}".to_string()),
+                                Ok(false) => (200, "{\"ok\":true,\"status\":\"up_to_date\"}".to_string()),
+                                Err(e) => (500, serde_json::json!({ "ok": false, "error": e.chars().take(400).collect::<String>() }).to_string()),
+                            }
+                        }
+                        _ => (404, "{\"ok\":false,\"error\":\"not found\"}".to_string()),
                     }
                 }
+            };
 
-                let mut resp = tiny_http::Response::from_string(resp_body)
-                    .with_status_code(status);
-                if let Some(o) = &origin {
-                    resp.add_header(tiny_http::Header::from_bytes("Access-Control-Allow-Origin", o.as_bytes()).unwrap());
-                    resp.add_header(tiny_http::Header::from_bytes("Vary", "Origin").unwrap());
-                }
-                resp.add_header(tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap());
-                resp.add_header(tiny_http::Header::from_bytes("Access-Control-Allow-Headers", "Content-Type").unwrap());
-                resp.add_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
-                let _ = req.respond(resp);
+            let mut resp = tiny_http::Response::from_string(resp_body)
+                .with_status_code(status);
+            if let Some(o) = &cors_origin {
+                resp.add_header(tiny_http::Header::from_bytes("Access-Control-Allow-Origin", o.as_bytes()).unwrap());
+                resp.add_header(tiny_http::Header::from_bytes("Vary", "Origin").unwrap());
             }
+            resp.add_header(tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap());
+            resp.add_header(tiny_http::Header::from_bytes(
+                "Access-Control-Allow-Headers", format!("Content-Type, {BRIDGE_TOKEN_HEADER}").as_bytes()).unwrap());
+            resp.add_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+            let _ = req.respond(resp);
         }
     });
 }
@@ -1241,6 +1280,9 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             migrate_legacy_autostart(app.handle());
+            if let Ok(dir) = app.path().resource_dir() {
+                let _ = RESOURCE_DIR.set(dir);
+            }
             // The farm's licence seat is tied to this computer (logs/machine.json).
             std::thread::spawn(machine_id::write_machine_file);
             if let Ok(dir) = app.path().app_data_dir() {
@@ -1253,10 +1295,13 @@ pub fn run() {
                 "Keep Computer Awake While the Farm Runs", true, keep_awake::enabled(), None::<&str>)?;
             app.manage(keep_awake::TrayItem(awake.clone()));
             let stop    = MenuItem::with_id(app, "stop",    "Stop Farm",              true, None::<&str>)?;
-            let migrate = MenuItem::with_id(app, "migrate", "Migrate from Terminal…", true, None::<&str>)?;
+            // No "Migrate from Terminal…" any more (audit 2026-11-30): a leftover from pre-Flux terminal
+            // installs whose soft_reset deleted all of ~/farm — .env (DASHBOARD_SECRET_KEY, so every
+            // encrypted secret in the database became unreadable), the Claude token in logs/.secure,
+            // the licence and seat files — while its dialog promised the data was kept.
             let reset   = MenuItem::with_id(app, "reset",   "Reset Setup…",           true, None::<&str>)?;
             let quit    = MenuItem::with_id(app, "quit",    "Quit",                   true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &updates, &awake, &stop, &migrate, &reset, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &updates, &awake, &stop, &reset, &quit])?;
 
             // macOS: monochrome template icon (OS adapts to menu bar colour)
             // Windows: use default coloured app icon
@@ -1321,18 +1366,6 @@ pub fn run() {
                             #[cfg(target_os = "macos")]
                             let _ = app.show();
                             let _ = w.emit("stop-requested", ());
-                        }
-                    }
-                    "migrate" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.set_always_on_top(true);
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                            let _ = w.set_always_on_top(false);
-                            #[cfg(target_os = "macos")]
-                            let _ = app.show();
-                            let _ = w.emit("migrate-requested", ());
                         }
                     }
                     "reset" => {
@@ -1401,6 +1434,8 @@ pub fn run() {
             check_update_safety,
             farm_update_pending,
             apply_farm_update,
+            farm_images_present,
+            bridge_token,
             farm_needs_migration,
             migrate_farm_names,
             run_docker_compose,
@@ -1414,7 +1449,6 @@ pub fn run() {
             check_farm_running,
             check_dashboard_health,
             stop_farm,
-            soft_reset,
             reset_setup,
             get_autostart,
             set_autostart,
@@ -1439,15 +1473,6 @@ pub fn run() {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
-
-    #[test]
-    fn project_ids_must_be_uuids() {
-        assert!(is_uuid("a39dd42e-4e11-47f3-855a-b40b1e2b13b8"));
-        for bad in ["", "x; rm -rf ~", "a39dd42e-4e11-47f3-855a-b40b1e2b13b8; id", "a39dd42e 4e11 47f3 855a b40b1e2b13b8",
-                    "../../etc/passwd", "a39dd42e-4e11-47f3-855a-b40b1e2b13bZ"] {
-            assert!(!is_uuid(bad), "{bad}");
-        }
-    }
 
     #[test]
     fn shell_quote_leaves_nothing_for_the_shell_to_expand() {
@@ -1476,5 +1501,53 @@ mod bridge_tests {
         assert!(BRIDGE_ORIGINS.contains(&"http://localhost:5174"));
         assert!(!BRIDGE_ORIGINS.contains(&"https://evil.example"));
         assert!(!BRIDGE_ORIGINS.contains(&"http://localhost:5174.evil.example"));
+    }
+
+    fn route(method: &str, url: &str, origin: Option<&str>, ct: Option<&str>, token: Option<&str>)
+        -> Result<BridgeRoute, (u16, &'static str)> {
+        bridge_route(&BridgeRequest { method, url, origin, content_type: ct, token }, "s3cret")
+    }
+
+    const DASH: Option<&str> = Some("http://localhost:5174");
+    const JSON: Option<&str> = Some("application/json");
+
+    #[test]
+    fn actions_need_post_json_and_a_token_or_dashboard_origin() {
+        for (url, want) in [("/open-terminal", BridgeRoute::OpenTerminal), ("/update-farm", BridgeRoute::UpdateFarm),
+                            ("/update-app", BridgeRoute::UpdateApp)] {
+            // Today's dashboard (Origin, no token) and an updated one (token) both work.
+            assert_eq!(route("POST", url, DASH, JSON, None), Ok(want));
+            assert_eq!(route("POST", url, DASH, Some("application/json; charset=utf-8"), Some("s3cret")), Ok(want));
+            assert_eq!(route("POST", url, None, JSON, Some("s3cret")), Ok(want));
+            // <img src> / no-cors GET, a container without Origin, a wrong token, a form post.
+            assert_eq!(route("GET", url, None, None, None).unwrap_err().0, 405);
+            assert_eq!(route("GET", url, DASH, None, None).unwrap_err().0, 405);
+            assert_eq!(route("POST", url, None, JSON, None).unwrap_err().0, 403);
+            assert_eq!(route("POST", url, None, JSON, Some("wrong!")).unwrap_err().0, 403);
+            assert_eq!(route("POST", url, DASH, Some("text/plain"), None).unwrap_err().0, 415);
+            assert_eq!(route("POST", url, None, None, Some("s3cret")).unwrap_err().0, 415);
+            // Another website: refused even with a valid-looking request.
+            assert_eq!(route("POST", url, Some("https://evil.example"), JSON, Some("s3cret")).unwrap_err().0, 403);
+            assert_eq!(route("OPTIONS", url, DASH, None, None), Ok(BridgeRoute::Preflight));
+        }
+    }
+
+    #[test]
+    fn read_only_endpoints_are_get_only_and_open_discuss_is_gone() {
+        assert_eq!(route("GET", "/update-status?refresh=1", DASH, None, None), Ok(BridgeRoute::UpdateStatus));
+        assert_eq!(route("GET", "/update-status", None, None, None), Ok(BridgeRoute::UpdateStatus));
+        assert_eq!(route("GET", "/health", None, None, None), Ok(BridgeRoute::Health));
+        assert_eq!(route("POST", "/update-status", DASH, JSON, None).unwrap_err().0, 405);
+        assert_eq!(route("POST", "/open-discuss", DASH, JSON, Some("s3cret")).unwrap_err().0, 404);
+        assert_eq!(route("GET", "/", None, None, None).unwrap_err().0, 404);
+    }
+
+    #[test]
+    fn secret_compare() {
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("abc", "abd"));
+        assert!(!same_secret("abc", "abcd"));
+        assert_eq!(bridge_secret().len(), 64);
+        assert_eq!(bridge_secret(), bridge_secret());
     }
 }

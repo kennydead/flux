@@ -40,6 +40,14 @@ export default function RunningScreen({ onBack }: Props) {
           .catch(() => {});
         return;
       }
+      if (d.type === "bridge-token") {
+        // The host bridge's per-launch secret (audit 2026-11-30): the dashboard sends it as the
+        // X-Flux-Bridge-Token header on its POSTs to http://127.0.0.1:8092. Only this frame gets it.
+        invoke<string>("bridge_token")
+          .then((token) => frameRef.current?.contentWindow?.postMessage({ source: "flux", type: "bridge-token", token }, "http://localhost:5174"))
+          .catch(() => {});
+        return;
+      }
       if (d.type === "host-info") {
         // "Access from other devices" in the dashboard's settings: this computer's network address.
         invoke<{ ips: string[]; hostname: string | null }>("host_network_info")
