@@ -11,10 +11,9 @@ interface Props {
 
 type DockerState = "checking" | "no-wsl" | "not-found" | "not-running" | "ready";
 
+// Docker first, WSL only when Docker is missing (audit 2026-11-30): a Hyper-V Docker Desktop
+// without WSL works fine but used to get stuck at "Install WSL".
 async function checkDocker(): Promise<DockerState> {
-  const wslOk = await invoke<boolean>("check_wsl_installed");
-  if (!wslOk) return "no-wsl";
-
   try {
     const out = await invoke<string>("run_command", {
       program: "docker",
@@ -23,7 +22,10 @@ async function checkDocker(): Promise<DockerState> {
     return out.trim() ? "ready" : "not-running";
   } catch (e: any) {
     const msg = String(e).toLowerCase();
-    if (msg.includes("not found") || msg.includes("no such file")) return "not-found";
+    if (msg.includes("not found") || msg.includes("no such file")) {
+      const wslOk = await invoke<boolean>("check_wsl_installed").catch(() => true);
+      return wslOk ? "not-found" : "no-wsl";
+    }
     return "not-running";
   }
 }

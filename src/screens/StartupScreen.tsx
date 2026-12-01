@@ -82,19 +82,27 @@ export default function StartupScreen({ onReady, onResetSetup }: Props) {
       // 3. Pull images (progress arrives as "farm-pull-progress" events) + tag
       set("pull", "active", "can take a few minutes after an update");
       let anyUpdated = false;
+      let pullNote = "";
       try {
         anyUpdated = await invoke<boolean>("pull_farm_images");
+        if (anyUpdated) pullNote = "updated to latest version";
       } catch (e) {
         // The farm is already running (Flux relaunched after its own update): a failed download
         // (offline, registry down) must not replace the working dashboard with an error screen.
-        if (!farmWasUp) throw e;
-        set("pull", "done", "couldn't download the farm update now — keeping the running farm");
-        invoke("start_host_bridge").catch(() => {});
-        await waitForDashboard();
-        setTimeout(() => onReady(), 600);
-        return;
+        if (farmWasUp) {
+          set("pull", "done", "couldn't download the farm update now — keeping the running farm");
+          invoke("start_host_bridge").catch(() => {});
+          await waitForDashboard();
+          setTimeout(() => onReady(), 600);
+          return;
+        }
+        // A stopped farm whose images are all on this computer starts offline too (audit
+        // 2026-11-30: it stopped here with an error); only a first install needs the download.
+        const present = await invoke<boolean>("farm_images_present").catch(() => false);
+        if (!present) throw e;
+        pullNote = "couldn't check for updates — starting with the version on this computer";
       }
-      set("pull", "done", anyUpdated ? "updated to latest version" : "");
+      set("pull", "done", pullNote);
 
       // Start services. When a new image was just pulled (or an earlier download is still not
       // installed), FORCE-RECREATE: a plain `up -d` does not reliably replace a running container

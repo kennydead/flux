@@ -40,6 +40,22 @@ export default function RunningScreen({ onBack }: Props) {
           .catch(() => {});
         return;
       }
+      if (d.type === "bridge-token") {
+        // The host bridge's per-launch secret (audit 2026-11-30): the dashboard sends it as the
+        // X-Flux-Bridge-Token header on its POSTs to http://127.0.0.1:8092. Only this frame gets it.
+        invoke<string>("bridge_token")
+          .then((token) => frameRef.current?.contentWindow?.postMessage({ source: "flux", type: "bridge-token", token }, "http://localhost:5174"))
+          .catch(() => {});
+        return;
+      }
+      if (d.type === "access-code") {
+        // The farm's access code (audit 2026-11-30): with the dashboard login off it is the owner's pass. Only
+        // this frame gets it; agents can't read the .env it lives in.
+        invoke<string | null>("access_code")
+          .then((code) => frameRef.current?.contentWindow?.postMessage({ source: "flux", type: "access-code", code }, "http://localhost:5174"))
+          .catch(() => {});
+        return;
+      }
       if (d.type === "host-info") {
         // "Access from other devices" in the dashboard's settings: this computer's network address.
         invoke<{ ips: string[]; hostname: string | null }>("host_network_info")

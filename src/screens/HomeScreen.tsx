@@ -74,7 +74,12 @@ export default function HomeScreen({ onStart }: Props) {
     try {
       setDownloading(true);
       const update = await check();
-      if (!update?.available) return;
+      if (!update?.available) {
+        // Nothing to install after all (audit 2026-11-30: the banner stayed at "Downloading… 0%").
+        setDownloading(false);
+        setUpdateVersion(null);
+        return;
+      }
       let downloaded = 0;
       let total = 0;
       // Marked BEFORE installing: on Windows the installer exits Flux from inside downloadAndInstall,

@@ -33,8 +33,6 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [showQuitConfirm, setShowQuitConfirm] = useState(false);
   const [quitting, setQuitting] = useState(false);
-  const [showMigrateConfirm, setShowMigrateConfirm] = useState(false);
-  const [migrating, setMigrating] = useState(false);
 
   // A farm update that was downloaded while the farm was busy: installed once it is idle.
   const [updatePending, setUpdatePending] = useState(false);
@@ -81,7 +79,11 @@ export default function App() {
       setInstallingUpdate(true);
       setNoticeHidden(false);
       try {
-        await invoke("apply_farm_update");
+        // false = another farm update (dashboard / tray) is installing right now: try again next tick.
+        if (!(await invoke<boolean>("apply_farm_update"))) {
+          if (!cancelled) timer = setTimeout(tick, SAFETY_POLL_MS);
+          return;
+        }
         // Wait for the recreated dashboard, then reload the frame onto the new version.
         for (let i = 0; i < 60; i++) {
           if (await invoke<boolean>("check_farm_running").catch(() => false)) break;
@@ -133,11 +135,6 @@ export default function App() {
     return () => { unlisten.then((f) => f()); };
   }, []);
 
-  useEffect(() => {
-    const unlisten = listen("migrate-requested", () => setShowMigrateConfirm(true));
-    return () => { unlisten.then((f) => f()); };
-  }, []);
-
   async function doQuit() {
     setQuitting(true);
     await invoke("confirm_quit");
@@ -154,12 +151,6 @@ export default function App() {
   async function doReset() {
     setResetting(true);
     await invoke("reset_setup");
-    window.location.reload();
-  }
-
-  async function doMigrate() {
-    setMigrating(true);
-    await invoke("soft_reset");
     window.location.reload();
   }
 
@@ -306,35 +297,6 @@ export default function App() {
                 disabled={stopping}
               >
                 {stopping ? "Stopping…" : "Stop Farm"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showMigrateConfirm && (
-        <div className="reset-overlay">
-          <div className="reset-dialog">
-            <h2>Migrate from Terminal Setup?</h2>
-            <p>
-              This will stop any running farm containers and remove the old farm directory.
-              Your task history and AI credentials will be preserved.
-              Flux AI will guide you through setup again.
-            </p>
-            <div className="reset-actions">
-              <button
-                className="reset-btn-cancel"
-                onClick={() => setShowMigrateConfirm(false)}
-                disabled={migrating}
-              >
-                Cancel
-              </button>
-              <button
-                className="reset-btn-confirm"
-                onClick={doMigrate}
-                disabled={migrating}
-              >
-                {migrating ? "Migrating…" : "Migrate"}
               </button>
             </div>
           </div>
