@@ -1209,6 +1209,10 @@ fn start_host_bridge(app: AppHandle) {
             // CORS headers only for an allowed Origin (a refused one gets none, so its page can't
             // even read the error).
             let cors_origin = origin.filter(|o| BRIDGE_ORIGINS.contains(&o.as_str()));
+            // Audit 2026-12-01: an Origin header proves nothing outside a browser (an agent's curl can send one),
+            // so without the secret only the harmless part is done: no terminal, and an update waits for the
+            // farm to be idle instead of "now".
+            let trusted = header_value(&req, BRIDGE_TOKEN_HEADER).is_some_and(|t| same_secret(t, secret));
 
             let (status, resp_body) = match route {
                 Err((code, msg)) => (code, serde_json::json!({ "ok": false, "error": msg }).to_string()),
@@ -1224,8 +1228,11 @@ fn start_host_bridge(app: AppHandle) {
                     let mut body = String::new();
                     let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
                     let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-                    let now = parsed["now"].as_bool() == Some(true);
+                    let now = trusted && parsed["now"].as_bool() == Some(true);
                     match action {
+                        BridgeRoute::OpenTerminal if !trusted => {
+                            (403, "{\"ok\":false,\"error\":\"missing bridge token\"}".to_string())
+                        }
                         BridgeRoute::OpenTerminal => {
                             if let Some(path) = parsed["path"].as_str() {
                                 open_folder_in_terminal(path);
