@@ -321,6 +321,11 @@ dashboard:\n\
     if !existing.lines().any(|l| l.starts_with("DASHBOARD_SECRET_KEY=")) {
         ensure_env_var(&env_path, "DASHBOARD_SECRET_KEY", &random_hex_key())?;
     }
+    // The farm's access code (audit 2026-11-30): with the dashboard login off, the owner's pass. Only this app
+    // (and the backend) read it from .env — no agent mounts that file. The farm makes one too if it's missing.
+    if !existing.lines().any(|l| l.starts_with("FARM_OWNER_CODE=")) {
+        ensure_env_var(&env_path, "FARM_OWNER_CODE", &random_hex_key())?;
+    }
 
     Ok(farm.to_string_lossy().into_owned())
 }
@@ -936,6 +941,28 @@ fn bridge_secret() -> &'static str {
     SECRET.get_or_init(random_hex_key)
 }
 
+/// The farm's access code from ~/farm/.env (None before setup).
+fn farm_access_code() -> Option<String> {
+    let content = std::fs::read_to_string(farm_dir().join(".env")).ok()?;
+    content.lines().find_map(|l| l.strip_prefix("FARM_OWNER_CODE=")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// The dashboard in Flux's frame asks for the farm's access code (RunningScreen.tsx, audit 2026-11-30).
+#[tauri::command]
+fn access_code() -> Option<String> {
+    farm_access_code()
+}
+
+/// The dashboard in a normal browser, with the access code in the address (taken out of it at once there).
+fn open_dashboard_in_browser(app: &tauri::AppHandle) {
+    use tauri_plugin_opener::OpenerExt;
+    let url = match farm_access_code() {
+        Some(code) => format!("http://localhost:5174/#access={code}"),
+        None => "http://localhost:5174/".to_string(),
+    };
+    let _ = app.opener().open_url(url, None::<&str>);
+}
+
 /// The dashboard in Flux's frame asks for the bridge secret (RunningScreen.tsx).
 #[tauri::command]
 fn bridge_token() -> String {
@@ -1291,6 +1318,7 @@ pub fn run() {
             }
             let show    = MenuItem::with_id(app, "show",    "Show Flux AI",           true, None::<&str>)?;
             let updates = MenuItem::with_id(app, "updates", "Check for Updates…",     true, None::<&str>)?;
+            let browser = MenuItem::with_id(app, "browser", "Open in Browser",        true, None::<&str>)?;
             let awake   = tauri::menu::CheckMenuItem::with_id(app, "keepawake",
                 "Keep Computer Awake While the Farm Runs", true, keep_awake::enabled(), None::<&str>)?;
             app.manage(keep_awake::TrayItem(awake.clone()));
@@ -1301,7 +1329,7 @@ pub fn run() {
             // the licence and seat files — while its dialog promised the data was kept.
             let reset   = MenuItem::with_id(app, "reset",   "Reset Setup…",           true, None::<&str>)?;
             let quit    = MenuItem::with_id(app, "quit",    "Quit",                   true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &updates, &awake, &stop, &reset, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &browser, &updates, &awake, &stop, &reset, &quit])?;
 
             // macOS: monochrome template icon (OS adapts to menu bar colour)
             // Windows: use default coloured app icon
@@ -1355,6 +1383,7 @@ pub fn run() {
                             let _ = w.emit("update-check-requested", ());
                         }
                     }
+                    "browser" => open_dashboard_in_browser(app),
                     "stop" => {
                         // Ask frontend to confirm before stopping
                         if let Some(w) = app.get_webview_window("main") {
@@ -1436,6 +1465,7 @@ pub fn run() {
             apply_farm_update,
             farm_images_present,
             bridge_token,
+            access_code,
             farm_needs_migration,
             migrate_farm_names,
             run_docker_compose,
