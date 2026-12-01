@@ -133,11 +133,16 @@ fn get_farm_dir() -> String {
 }
 
 // Rust-side HTTP checks bypass webview CORS restrictions
+// The farm listens on 127.0.0.1 only. Asked as "localhost", Windows tries ::1 first, where nothing answers until the
+// 3-second timeout — every check failed and the start stopped at "Ready" (owner's Windows laptop, 2026-12-01).
+const FARM_FRONTEND_URL: &str = "http://127.0.0.1:5174";
+const FARM_HEALTH_URL: &str = "http://127.0.0.1:8090/health";
+
 #[tauri::command]
 async fn check_farm_running() -> bool {
     // Check the frontend (5174) — what the iframe actually loads
     tauri::async_runtime::spawn_blocking(|| {
-        ureq::get("http://localhost:5174")
+        ureq::get(FARM_FRONTEND_URL)
             .timeout(std::time::Duration::from_secs(3))
             .call()
             .map(|r| r.status() == 200)
@@ -150,7 +155,7 @@ async fn check_farm_running() -> bool {
 #[tauri::command]
 async fn check_dashboard_health() -> bool {
     tauri::async_runtime::spawn_blocking(|| {
-        ureq::get("http://localhost:8090/health")
+        ureq::get(FARM_HEALTH_URL)
             .timeout(std::time::Duration::from_secs(3))
             .call()
             .map(|r| r.status() == 200)
@@ -435,7 +440,7 @@ async fn pull_farm_images(app: AppHandle) -> Result<bool, String> {
 
 /// Farm endpoint saying whether recreating the dashboard now would interrupt work (a run check,
 /// a preview, a planning session…). Old farms don't have it: 404 / no answer = "unknown → safe".
-const UPDATE_SAFETY_URL: &str = "http://localhost:8090/system/update-safety";
+const UPDATE_SAFETY_URL: &str = "http://127.0.0.1:8090/system/update-safety";
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 struct SafetyReason {
