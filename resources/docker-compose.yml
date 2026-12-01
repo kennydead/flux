@@ -15,6 +15,9 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+    # Only the backend reaches the database (audit 2026-11-30): agents, checks and sessions share the default
+    # network, and an agent tricked by a repository's content must not be able to rewrite the farm's tables.
+    networks: [db]
 
   dashboard-backend:
     image: registry.flux-ai.si/flux-ai-si/dashboard-backend:${FARM_CHANNEL:-latest}
@@ -51,6 +54,7 @@ services:
       dashboard-db:
         condition: service_healthy
     restart: unless-stopped
+    networks: [default, db]
 
   dashboard-frontend:
     image: registry.flux-ai.si/flux-ai-si/dashboard-frontend:${FARM_CHANNEL:-latest}
@@ -132,3 +136,9 @@ volumes:
   reviewer-workspace:
   auditor-workspace:
   demo-repos:
+
+networks:
+  default: {}
+  # The database's own network: internal (no way out), only dashboard-db and dashboard-backend on it.
+  db:
+    internal: true
