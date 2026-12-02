@@ -195,7 +195,12 @@ export default function StartupScreen({ onReady, onResetSetup }: Props) {
     const showNote = (n: string) => { if (n !== note) { note = n; set("ready", "active", n); } };
     for (;;) {
       if (await invoke<boolean>("check_dashboard_health").catch(() => false)) break;
-      const st = await invoke<BackendStatus>("dashboard_backend_status").catch(() => null);
+      // Bounded: a frozen Docker CLI (Docker Desktop hung, common on Windows) never answers — counts as a bad poll
+      // instead of spinning forever past the ceiling (audit 2026-12-02).
+      const st = await Promise.race([
+        invoke<BackendStatus>("dashboard_backend_status").catch(() => null),
+        delay(20_000).then(() => null),
+      ]);
       const elapsed = Date.now() - started;
       if (!st || ["exited", "dead", "missing", "unknown"].includes(st.state)) {
         // A few polls in a row, so a container that is just being (re)created doesn't count.

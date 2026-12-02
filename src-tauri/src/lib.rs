@@ -285,6 +285,19 @@ async fn validate_license_key(key: String) -> Result<bool, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The saved licence, checked with the licence server: Some(false) = refused (expired, revoked), None = no saved key
+/// or no verdict (offline, server trouble). "Back to Setup" skips the licence step only when it isn't refused —
+/// skipping a refused one looped through the same failed download (audit 2026-12-02).
+#[tauri::command]
+async fn saved_license_valid() -> Option<bool> {
+    let key = std::fs::read_to_string(farm_dir().join("logs").join("license_key.txt")).ok()?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    validate_license_key(key).await.ok()
+}
+
 #[tauri::command]
 fn save_license_key(key: String) -> Result<(), String> {
     let logs = farm_dir().join("logs");
@@ -1551,6 +1564,7 @@ pub fn run() {
             farm_images_present,
             bridge_token,
             access_code,
+            saved_license_valid,
             farm_needs_migration,
             migrate_farm_names,
             run_docker_compose,

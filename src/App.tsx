@@ -162,7 +162,10 @@ export default function App() {
   // (reset_setup removes the saved key, so the setup asks for one again).
   async function goToSetup() {
     const hasLicense = await invoke<boolean>("check_license").catch(() => false);
-    setInitialStep(hasLicense ? "docker" : "license");
+    // A saved licence the server now refuses (expired, seat released) goes back to the licence step; offline or
+    // server trouble keeps skipping it (audit 2026-12-02).
+    const verdict = hasLicense ? await invoke<boolean | null>("saved_license_valid").catch(() => null) : null;
+    setInitialStep(hasLicense && verdict !== false ? "docker" : "license");
     setState("setup");
   }
 
