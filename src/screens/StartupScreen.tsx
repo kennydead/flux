@@ -29,7 +29,18 @@ const INITIAL_STEPS: Step[] = [
 ];
 
 
-const AGENT_TAGS = ["agentfarm-coder", "agentfarm-reviewer", "agentfarm-planner", "agentfarm-auditor"];
+/** dashboard_backend_status (Rust): the backend container while /health is not up yet. */
+interface BackendStatus {
+  state: string;
+  exit_code: number;
+  restarts: number;
+  migrating: boolean;
+}
+
+/** Ceiling for the backend wait while its container keeps running (2026-12-02: was ~160 s). */
+const BACKEND_WAIT_MS = 15 * 60 * 1000;
+
+const AGENT_TAGS =["agentfarm-coder", "agentfarm-reviewer", "agentfarm-planner", "agentfarm-auditor"];
 
 export default function StartupScreen({ onReady, onResetSetup }: Props) {
   const [steps, setSteps] = useState<Step[]>(INITIAL_STEPS);
@@ -172,15 +183,43 @@ export default function StartupScreen({ onReady, onResetSetup }: Props) {
     }
   }
 
-  async function waitForDashboard(attempts = 80) {
-    // Step 1: wait for backend (DB init can be slow on first run)
-    let backendUp = false;
-    for (let i = 0; i < attempts; i++) {
-      backendUp = await invoke<boolean>("check_dashboard_health").catch(() => false);
-      if (backendUp) break;
+  async function waitForDashboard() {
+    // Step 1: wait for the backend. Why (2026-12-02): the first start after a big update runs many
+    // database migrations before the server starts (Windows 0.4.0 → 1.0.4 took longer than the old
+    // ~160 s limit, and Flux showed an error while the farm was fine). Keep waiting while the backend
+    // container runs; stop only when it stopped / keeps crashing, or after BACKEND_WAIT_MS.
+    const started = Date.now();
+    let firstRestarts: number | null = null;
+    let badPolls = 0;
+    let note = "";
+    const showNote = (n: string) => { if (n !== note) { note = n; set("ready", "active", n); } };
+    for (;;) {
+      if (await invoke<boolean>("check_dashboard_health").catch(() => false)) break;
+      const st = await invoke<BackendStatus>("dashboard_backend_status").catch(() => null);
+      const elapsed = Date.now() - started;
+      if (!st || ["exited", "dead", "missing", "unknown"].includes(st.state)) {
+        // A few polls in a row, so a container that is just being (re)created doesn't count.
+        if (++badPolls >= 5) {
+          if (st && (st.state === "exited" || st.state === "dead")) {
+            throw new Error(`The farm's dashboard stopped while starting (exit code ${st.exit_code}). Press Try Again; if it happens again, restart Docker Desktop and try once more.`);
+          }
+          throw new Error("The farm's dashboard is not running. Check that Docker is running and try again.");
+        }
+      } else {
+        badPolls = 0;
+        if (firstRestarts === null) firstRestarts = st.restarts;
+        if (st.restarts - firstRestarts >= 3) {
+          throw new Error("The farm's dashboard keeps restarting while it starts. Press Try Again; if it happens again, restart Docker Desktop and try once more.");
+        }
+        if (st.migrating) showNote("updating the farm's database — this can take a few minutes the first time after an update");
+        else if (elapsed > 60_000) showNote("still starting — this can take a few minutes after an update");
+      }
+      if (elapsed > BACKEND_WAIT_MS) {
+        throw new Error("The farm is taking unusually long to start. It may still be finishing — wait a minute, then press Try Again.");
+      }
       await delay(2000);
     }
-    if (!backendUp) throw new Error("Dashboard did not start in time. Check that Docker is running and try again.");
+    if (note) set("ready", "active", "");
 
     // Step 2: wait for frontend (separate container, may lag behind backend)
     for (let i = 0; i < 20; i++) {
