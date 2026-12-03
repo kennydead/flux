@@ -49,6 +49,9 @@ services:
       - ./logs:/farm/logs
       - ./live:/farm/live
       - claude-home:/home/agent:ro
+      # Each project's own folders (conversations, transcripts, pip packages, download caches): the backend creates
+      # and reads them; containers get only their own project's (S6, 2026-12-03; app/claude_home.py).
+      - claude-projects:/farm/claude-projects
       - demo-repos:/demo-repos
     depends_on:
       dashboard-db:
@@ -73,7 +76,6 @@ services:
       AGENT_MODE: coder
     volumes:
       - ./config.yml:/app/config.yml:ro
-      - claude-home:/home/agent
       - coder-workspace:/workspace/coder
       - ./logs:/app/logs
       - demo-repos:/demo-repos
@@ -89,7 +91,6 @@ services:
       WORKSPACE_DIR: /workspace/reviewer
     volumes:
       - ./config.yml:/app/config.yml:ro
-      - claude-home:/home/agent
       - reviewer-workspace:/workspace/reviewer
       - ./logs:/app/logs
       - demo-repos:/demo-repos
@@ -104,7 +105,6 @@ services:
       AGENT_MODE: planner
     volumes:
       - ./config.yml:/app/config.yml:ro
-      - claude-home:/home/agent
       - ./logs:/app/logs
       - demo-repos:/demo-repos
     profiles:
@@ -120,7 +120,6 @@ services:
       AUDIT_WORKSPACE: /workspace/auditor
     volumes:
       - ./config.yml:/app/config.yml:ro
-      - claude-home:/home/agent
       - auditor-workspace:/workspace/auditor
       - ./logs:/app/logs
       - demo-repos:/demo-repos
@@ -132,6 +131,7 @@ services:
 volumes:
   dashboard-db-data:
   claude-home:
+  claude-projects:
   coder-workspace:
   reviewer-workspace:
   auditor-workspace:
