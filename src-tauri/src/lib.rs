@@ -303,6 +303,7 @@ fn save_license_key(key: String) -> Result<(), String> {
     let logs = farm_dir().join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     machine_id::write_machine_file();   // before the farm's first start takes a seat with it
+    machine_id::write_app_version_file();   // first start: logs/ may not have existed at app start (2026-12-03)
     // Owner-only and atomic (audit 2026-11-30: it was written world-readable, in place).
     docker_env::write_private(&logs.join("license_key.txt"), key.trim()).map_err(|e| e.to_string())
 }
@@ -1409,7 +1410,12 @@ pub fn run() {
                 let _ = RESOURCE_DIR.set(dir);
             }
             // The farm's licence seat is tied to this computer (logs/machine.json).
-            std::thread::spawn(machine_id::write_machine_file);
+            // ...and the app's version rides along with its check-in, for the admin (2026-12-03).
+            machine_id::set_app_version(app.package_info().version.to_string());
+            std::thread::spawn(|| {
+                machine_id::write_machine_file();
+                machine_id::write_app_version_file();
+            });
             if let Ok(dir) = app.path().app_data_dir() {
                 docker_env::set_app_data_dir(dir);
                 docker_env::sweep_temp_login_configs();
