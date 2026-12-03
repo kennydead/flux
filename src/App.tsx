@@ -26,7 +26,7 @@ async function isFarmRunning(): Promise<boolean> {
 
 export default function App() {
   const [state, setState] = useState<AppState>("loading");
-  const [initialStep] = useState<SetupStep>("license");
+  const [initialStep, setInitialStep] = useState<SetupStep>("license");
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [showStopConfirm, setShowStopConfirm] = useState(false);
@@ -156,6 +156,19 @@ export default function App() {
 
   const [isConfigured, setIsConfigured] = useState(false);
 
+  // Why (2026-12-02): "Back to Setup" after a failed start asked for the licence code again on a
+  // computer that already had an active one (Windows upgrade, 2026-12-01). With a saved licence the
+  // setup starts at the Docker step; changing the licence stays possible via the tray menu "Reset Setup…"
+  // (reset_setup removes the saved key, so the setup asks for one again).
+  async function goToSetup() {
+    const hasLicense = await invoke<boolean>("check_license").catch(() => false);
+    // A saved licence the server now refuses (expired, seat released) goes back to the licence step; offline or
+    // server trouble keeps skipping it (audit 2026-12-02).
+    const verdict = hasLicense ? await invoke<boolean | null>("saved_license_valid").catch(() => null) : null;
+    setInitialStep(hasLicense && verdict !== false ? "docker" : "license");
+    setState("setup");
+  }
+
   useEffect(() => {
     if (import.meta.env.DEV) { setIsConfigured(true); setState("home"); return; }
     async function init() {
@@ -197,12 +210,12 @@ export default function App() {
           <span className="app-loading-spinner" />
         </div>
       )}
-      {state === "home"    && <HomeScreen isConfigured={isConfigured} onStart={() => setState(isConfigured ? "startup" : "setup")} />}
+      {state === "home"    && <HomeScreen isConfigured={isConfigured} onStart={() => (isConfigured ? setState("startup") : goToSetup())} />}
       {state === "setup"   && <SetupFlow initialStep={initialStep} onComplete={() => { invoke("mark_setup_complete"); setIsConfigured(true); setState("startup"); }} />}
       {state === "startup" && (
         <StartupScreen
           onReady={(deferred) => { if (deferred) deferUpdate(deferred); setState("running"); }}
-          onResetSetup={() => setState("setup")}
+          onResetSetup={goToSetup}
         />
       )}
       {state === "running" && <RunningScreen key={dashboardNonce} onBack={() => setState("home")} />}

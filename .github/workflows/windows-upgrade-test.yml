@@ -85,7 +85,9 @@ jobs:
             Start-Process msiexec -Wait -ArgumentList "/i `"$($new.FullName)`" /qn"
           } else {
             $new = Get-ChildItem -Recurse src-tauri/target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
-            Start-Process $new.FullName -Wait -ArgumentList "/S"
+            # As the in-app updater runs it (/UPDATE = update mode, which only renews shortcuts that exist — the
+            # 0.4.0 upgrade lost its Start menu entry that way, 2026-12-02): the Start menu check below covers it.
+            Start-Process $new.FullName -Wait -ArgumentList "/S", "/UPDATE"
           }
           Write-Host "installed $($new.Name)"
 

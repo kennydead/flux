@@ -165,6 +165,79 @@ async fn check_dashboard_health() -> bool {
     .unwrap_or(false)
 }
 
+/// What the dashboard backend container is doing while /health does not answer yet.
+/// Why (2026-12-02): the first start after a big upgrade (0.4.0 → 1.0.4 on Windows) runs many
+/// database migrations before uvicorn starts (CMD: alembic upgrade head && uvicorn …); Flux gave up
+/// after ~160 s and showed "did not start in time" while the farm was fine. The start screen now
+/// keeps waiting while this container runs, and stops only when it exited or keeps crashing.
+#[derive(serde::Serialize, Clone, Debug)]
+struct BackendStatus {
+    /// Docker's state ("running", "restarting", "exited", "dead", …), "missing" when there is no
+    /// container, "unknown" when docker did not answer.
+    state: String,
+    exit_code: i64,
+    restarts: i64,
+    /// The last log lines are alembic's and uvicorn has not started after them.
+    migrating: bool,
+}
+
+/// True when the newest alembic line comes after the newest uvicorn start line (or there is none).
+fn log_shows_migration(log: &str) -> bool {
+    let lines: Vec<&str> = log.lines().collect();
+    let last_alembic = lines.iter().rposition(|l| l.contains("alembic"));
+    let last_server = lines.iter().rposition(|l| {
+        l.contains("Started server process") || l.contains("Uvicorn running") || l.contains("Waiting for application startup")
+    });
+    match (last_alembic, last_server) {
+        (Some(a), Some(s)) => a > s,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn dashboard_backend_status_blocking() -> BackendStatus {
+    let unknown = |state: &str| BackendStatus { state: state.to_string(), exit_code: 0, restarts: 0, migrating: false };
+    // Found by compose labels rather than the "agentfarm-dashboard-backend-1" name.
+    let ps = docker_command()
+        .args([
+            "ps", "-aq",
+            "--filter", &format!("label=com.docker.compose.project={FARM_PROJECT}"),
+            "--filter", "label=com.docker.compose.service=dashboard-backend",
+        ])
+        .output();
+    let id = match ps {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(String::from),
+        _ => return unknown("unknown"),
+    };
+    let Some(id) = id else { return unknown("missing") };
+    let info = docker_out(&["inspect", "--format", "{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}", &id]);
+    let mut parts = info.split('|');
+    let state = parts.next().unwrap_or("").trim().to_string();
+    if state.is_empty() {
+        return unknown("unknown");
+    }
+    let exit_code = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let restarts = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    // alembic and uvicorn log to stderr; read both streams.
+    let migrating = docker_command()
+        .args(["logs", "--tail", "40", &id])
+        .output()
+        .map(|o| {
+            let mut log = String::from_utf8_lossy(&o.stdout).into_owned();
+            log.push_str(&String::from_utf8_lossy(&o.stderr));
+            log_shows_migration(&log)
+        })
+        .unwrap_or(false);
+    BackendStatus { state, exit_code, restarts, migrating }
+}
+
+#[tauri::command]
+async fn dashboard_backend_status() -> BackendStatus {
+    tauri::async_runtime::spawn_blocking(dashboard_backend_status_blocking)
+        .await
+        .unwrap_or(BackendStatus { state: "unknown".into(), exit_code: 0, restarts: 0, migrating: false })
+}
+
 #[tauri::command]
 fn check_license() -> bool {
     farm_dir().join("logs").join("license_key.txt").exists()
@@ -210,6 +283,19 @@ async fn validate_license_key(key: String) -> Result<bool, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The saved licence, checked with the licence server: Some(false) = refused (expired, revoked), None = no saved key
+/// or no verdict (offline, server trouble). "Back to Setup" skips the licence step only when it isn't refused —
+/// skipping a refused one looped through the same failed download (audit 2026-12-02).
+#[tauri::command]
+async fn saved_license_valid() -> Option<bool> {
+    let key = std::fs::read_to_string(farm_dir().join("logs").join("license_key.txt")).ok()?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    validate_license_key(key).await.ok()
 }
 
 #[tauri::command]
@@ -1478,6 +1564,7 @@ pub fn run() {
             farm_images_present,
             bridge_token,
             access_code,
+            saved_license_valid,
             farm_needs_migration,
             migrate_farm_names,
             run_docker_compose,
@@ -1490,6 +1577,7 @@ pub fn run() {
             check_docker_running,
             check_farm_running,
             check_dashboard_health,
+            dashboard_backend_status,
             stop_farm,
             reset_setup,
             get_autostart,
@@ -1515,6 +1603,18 @@ pub fn run() {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
+
+    #[test]
+    fn backend_log_migration_detection() {
+        let mig = "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.\nINFO  [alembic.runtime.migration] Running upgrade a1 -> b2, add x\n";
+        assert!(log_shows_migration(mig));
+        let up = format!("{mig}INFO:     Started server process [1]\nINFO:     Waiting for application startup.\n");
+        assert!(!log_shows_migration(&up));
+        // A restart after the server ran: migrations again.
+        assert!(log_shows_migration(&format!("{up}{mig}")));
+        assert!(!log_shows_migration("INFO:     Uvicorn running on http://0.0.0.0:8090\n"));
+        assert!(!log_shows_migration(""));
+    }
 
     #[test]
     fn shell_quote_leaves_nothing_for_the_shell_to_expand() {
