@@ -11,6 +11,7 @@ mod registry;
 mod updates;
 mod keep_awake;
 mod machine_id;
+mod farm_cleanup;
 
 const FARM_VERSION: &str = "latest";
 /// Our names for the farm's images (owner 2026-11-30: neutral, nothing personal visible): registry::IMAGE_PREFIX.
@@ -831,42 +832,33 @@ async fn run_docker_compose(sub_args: Vec<String>) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Stop Farm, Quit and Reset Setup stop EVERYTHING the farm started (farm_cleanup::stop_everything), not only
+/// the three dashboard services: `compose down` alone left agents, the login helper and sessions running
+/// (owner's Windows, 2026-12-04).
 #[tauri::command]
 async fn stop_farm() -> Result<(), String> {
     keep_awake::set_farm_running(false);
-    let farm = farm_dir();
-    let compose_file = farm.join("docker-compose.yml").to_string_lossy().into_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = docker_command()
-            .args(["compose", "-f", &compose_file, "down"])
-            .output();
-        legacy_down(&compose_file);
-    }).await.map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(farm_cleanup::stop_everything).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
 async fn reset_setup() -> Result<(), String> {
     let farm = farm_dir();
-
-    // Stop running containers
-    let compose_file = farm.join("docker-compose.yml").to_string_lossy().into_owned();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let _ = docker_command()
-            .args(["compose", "-f", &compose_file, "down"])
-            .output();
-        legacy_down(&compose_file);
-    }).await;
+    keep_awake::set_farm_running(false);
 
     // Remove license key
     let _ = std::fs::remove_file(farm.join("logs").join("license_key.txt"));
     registry::forget();
 
-    // Remove Claude auth volume
+    // Stop everything, then remove the Claude login volume. The containers that use it (login helper,
+    // sessions) are removed first — a stopped container still holds its volume (2026-12-04); the farm makes
+    // new ones on its next start.
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        let _ = docker_command()
-            .args(["volume", "rm", "-f", &format!("{FARM_PROJECT}_claude-home"), &format!("{LEGACY_PROJECT}_claude-home")])
-            .output();
+        farm_cleanup::stop_everything();
+        let vols = [format!("{FARM_PROJECT}_claude-home"), format!("{LEGACY_PROJECT}_claude-home")];
+        farm_cleanup::remove_containers_using(&vols);
+        let _ = docker_command().args(["volume", "rm", "-f", &vols[0], &vols[1]]).output();
     }).await;
 
     Ok(())
@@ -875,15 +867,59 @@ async fn reset_setup() -> Result<(), String> {
 #[tauri::command]
 async fn confirm_quit(app: AppHandle) {
     keep_awake::set_farm_running(false);
-    let farm = farm_dir();
-    let compose_file = farm.join("docker-compose.yml").to_string_lossy().into_owned();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let _ = docker_command()
-            .args(["compose", "-f", &compose_file, "down"])
-            .output();
-        legacy_down(&compose_file);
-    }).await;
+    let _ = tauri::async_runtime::spawn_blocking(farm_cleanup::stop_everything).await;
     app.exit(0);
+}
+
+/// Can "Remove Flux AI Data…" give this computer's license seat back? Only through the running farm.
+#[tauri::command]
+async fn seat_release_possible() -> bool {
+    farm_access_code().is_some() && check_dashboard_health().await
+}
+
+#[derive(serde::Serialize)]
+struct RemoveDataResult {
+    /// "released", "not_released" (asked, but the farm could not), "skipped" (not asked / farm not running).
+    seat: String,
+    left: Vec<String>,
+}
+
+/// Give this computer's license seat back through the farm (POST /settings/license/release with the
+/// farm's access code). Best effort: a farm with its login switched on refuses the code.
+fn release_seat_blocking() -> bool {
+    let Some(code) = farm_access_code() else { return false };
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .post("http://127.0.0.1:8090/settings/license/release")
+        .set("Authorization", &format!("Bearer {code}"))
+        .call()
+        .is_ok()
+}
+
+/// Tray → "Remove Flux AI Data…" (2026-12-04): before uninstalling, delete everything Flux AI's farm keeps on
+/// this computer — its Docker containers, volumes (also the old claudeagentfarm_* ones), networks and images,
+/// and ~/farm. Kept: the app's own settings and this computer's identity, which comes from the hardware
+/// (machine_id.rs), so a reinstall is the same computer for the license.
+#[tauri::command]
+async fn remove_farm_data(release_seat: bool) -> Result<RemoveDataResult, String> {
+    keep_awake::set_farm_running(false);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let seat = if release_seat && farm_access_code().is_some() {
+            if release_seat_blocking() { "released" } else { "not_released" }
+        } else {
+            "skipped"
+        };
+        farm_cleanup::stop_everything();
+        let report = farm_cleanup::remove_all_data();
+        registry::forget();
+        RemoveDataResult { seat: seat.to_string(), left: report.left }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    updates::clear_cache();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1425,6 +1461,9 @@ pub fn run() {
                 machine_id::write_machine_file();
                 machine_id::write_app_version_file();
             });
+            // Windows: each in-app update left its download in %TEMP% (2026-12-04).
+            #[cfg(windows)]
+            std::thread::spawn(farm_cleanup::sweep_updater_leftovers);
             if let Ok(dir) = app.path().app_data_dir() {
                 docker_env::set_app_data_dir(dir);
                 docker_env::sweep_temp_login_configs();
@@ -1441,8 +1480,9 @@ pub fn run() {
             // encrypted secret in the database became unreadable), the Claude token in logs/.secure,
             // the licence and seat files — while its dialog promised the data was kept.
             let reset   = MenuItem::with_id(app, "reset",   "Reset Setup…",           true, None::<&str>)?;
+            let remove  = MenuItem::with_id(app, "removedata", "Remove Flux AI Data…", true, None::<&str>)?;
             let quit    = MenuItem::with_id(app, "quit",    "Quit",                   true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &browser, &updates, &awake, &stop, &reset, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &browser, &updates, &awake, &stop, &reset, &remove, &quit])?;
 
             // macOS: monochrome template icon (OS adapts to menu bar colour)
             // Windows: use default coloured app icon
@@ -1515,6 +1555,14 @@ pub fn run() {
                             let _ = w.show();
                             let _ = w.set_focus();
                             let _ = w.emit("reset-requested", ());
+                        }
+                    }
+                    "removedata" => {
+                        show_main_window(app);
+                        #[cfg(target_os = "macos")]
+                        let _ = app.show();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.emit("remove-data-requested", ());
                         }
                     }
                     "quit" => {
@@ -1598,6 +1646,8 @@ pub fn run() {
             get_autostart,
             set_autostart,
             confirm_quit,
+            seat_release_possible,
+            remove_farm_data,
             get_farm_version,
             check_for_update,
             desktop_notify,

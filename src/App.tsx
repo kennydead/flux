@@ -16,6 +16,8 @@ const SAFETY_POLL_MS = 30_000;
 
 type AppState = "loading" | "setup" | "home" | "startup" | "running";
 
+type RemoveDataResult = { seat: "released" | "not_released" | "skipped"; left: string[] };
+
 async function isFarmRunning(): Promise<boolean> {
   try {
     return await invoke<boolean>("check_farm_running");
@@ -33,6 +35,12 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [showQuitConfirm, setShowQuitConfirm] = useState(false);
   const [quitting, setQuitting] = useState(false);
+  // Tray → "Remove Flux AI Data…" (2026-12-04): delete the farm's data before uninstalling.
+  const [removePhase, setRemovePhase] = useState<"closed" | "confirm" | "removing" | "done">("closed");
+  const [seatPossible, setSeatPossible] = useState(false);
+  const [releaseSeat, setReleaseSeat] = useState(true);
+  const [removeResult, setRemoveResult] = useState<RemoveDataResult | null>(null);
+  const [farmDir, setFarmDir] = useState("");
 
   // A farm update that was downloaded while the farm was busy: installed once it is idle.
   const [updatePending, setUpdatePending] = useState(false);
@@ -134,6 +142,27 @@ export default function App() {
     const unlisten = listen("quit-requested", () => setShowQuitConfirm(true));
     return () => { unlisten.then((f) => f()); };
   }, []);
+
+  useEffect(() => {
+    const unlisten = listen("remove-data-requested", async () => {
+      setRemoveResult(null);
+      setReleaseSeat(true);
+      setRemovePhase("confirm");
+      setFarmDir(await invoke<string>("get_farm_dir").catch(() => ""));
+      setSeatPossible(await invoke<boolean>("seat_release_possible").catch(() => false));
+    });
+    return () => { unlisten.then((f) => f()); };
+  }, []);
+
+  async function doRemoveData() {
+    setRemovePhase("removing");
+    try {
+      setRemoveResult(await invoke<RemoveDataResult>("remove_farm_data", { releaseSeat: seatPossible && releaseSeat }));
+    } catch (e) {
+      setRemoveResult({ seat: "skipped", left: [String(e)] });
+    }
+    setRemovePhase("done");
+  }
 
   async function doQuit() {
     setQuitting(true);
@@ -273,13 +302,14 @@ export default function App() {
             ) : (
               <>
                 <h2>Quit Flux AI?</h2>
-                <p>This will stop the farm and all running agents before closing.</p>
+                <p>Quitting stops the farm and everything it runs: agents, previews and sessions.</p>
+                <p>To keep the farm working (for example overnight), close this window instead. Flux AI stays in the tray.</p>
                 <div className="reset-actions">
                   <button className="reset-btn-cancel" onClick={() => setShowQuitConfirm(false)}>
                     Cancel
                   </button>
                   <button className="reset-btn-confirm" onClick={doQuit}>
-                    Quit
+                    Quit and Stop the Farm
                   </button>
                 </div>
               </>
@@ -312,6 +342,87 @@ export default function App() {
                 {stopping ? "Stopping…" : "Stop Farm"}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {removePhase !== "closed" && (
+        <div className="reset-overlay">
+          <div className="reset-dialog">
+            {removePhase === "confirm" && (
+              <>
+                <h2>Remove Flux AI data?</h2>
+                <p>This deletes everything Flux AI keeps on this computer:</p>
+                <ul className="remove-data-list">
+                  <li>your projects' farm history: specs, tasks, plans, conversations and reports</li>
+                  <li>your settings, connections and the farm's Claude sign-in</li>
+                  <li>the farm's Docker data: its containers, storage and downloaded images</li>
+                  <li>the farm folder{farmDir ? ` (${farmDir})` : ""}</li>
+                </ul>
+                <p>
+                  <strong>Your code is not deleted</strong> — it lives in your repositories. Only changes in a
+                  Vibe code session that were never pushed are lost.
+                </p>
+                {seatPossible ? (
+                  <label className="remove-data-check">
+                    <input type="checkbox" checked={releaseSeat} onChange={(e) => setReleaseSeat(e.target.checked)} />
+                    <span>Give this computer's license seat back first, so you can use Flux AI on another computer</span>
+                  </label>
+                ) : (
+                  <p>
+                    The farm isn't running, so this computer keeps its license seat. To free it, start the farm and
+                    give it back in the dashboard's Settings first, or free it later from another computer.
+                  </p>
+                )}
+                <p>This can't be undone.</p>
+                <div className="reset-actions">
+                  <button className="reset-btn-cancel" onClick={() => setRemovePhase("closed")}>
+                    Cancel
+                  </button>
+                  <button className="reset-btn-confirm" onClick={doRemoveData}>
+                    Remove Everything
+                  </button>
+                </div>
+              </>
+            )}
+            {removePhase === "removing" && (
+              <>
+                <h2>Removing Flux AI data…</h2>
+                <p>Stopping the farm and deleting its data. This can take a minute.</p>
+                <div className="reset-actions">
+                  <span className="quit-spinner" />
+                </div>
+              </>
+            )}
+            {removePhase === "done" && removeResult && (
+              <>
+                <h2>{removeResult.left.length ? "Almost done" : "Done — you can uninstall Flux AI now"}</h2>
+                {removeResult.seat === "released" && <p>This computer's license seat is free again.</p>}
+                {removeResult.seat === "not_released" && (
+                  <p>
+                    The license seat could not be given back from here. You can free this computer later from
+                    another computer's dashboard (Settings).
+                  </p>
+                )}
+                {removeResult.left.length > 0 && (
+                  <>
+                    <p>Flux AI could not remove everything. Still on this computer:</p>
+                    <ul className="remove-data-list">
+                      {removeResult.left.map((l) => <li key={l}>{l}</li>)}
+                    </ul>
+                    <p>Restart your computer and use “Remove Flux AI Data…” again, or uninstall Flux AI as it is.</p>
+                  </>
+                )}
+                <div className="reset-actions">
+                  <button className="reset-btn-cancel" onClick={() => window.location.reload()}>
+                    Set Up Again
+                  </button>
+                  <button className="reset-btn-confirm" onClick={() => invoke("confirm_quit")}>
+                    Quit Flux AI
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -157,3 +157,26 @@
 .farm-update-notice-close:hover {
   color: var(--text);
 }
+
+/* "Remove Flux AI Data…" dialog (2026-12-04) */
+.remove-data-list {
+  margin: 0 0 0 18px;
+  padding: 0;
+  font-size: 14px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.remove-data-check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 14px;
+  color: var(--text);
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.remove-data-check input {
+  margin-top: 3px;
+}

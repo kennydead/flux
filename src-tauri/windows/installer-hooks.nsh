@@ -52,3 +52,40 @@ Var FluxAILegacyDesktop
     WriteRegStr HKCU "${RUNKEY}" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe"'
   fluxai_no_autostart:
 !macroend
+
+; $R0 = 1 when the command line contains NEEDLE (case-insensitive), else 0. ID keeps the labels unique.
+!macro FLUXAI_CMDLINE_HAS NEEDLE ID
+  Push $R1
+  Push $R2
+  Push $R3
+  StrCpy $R0 0
+  StrLen $R3 "${NEEDLE}"
+  StrCpy $R1 0
+  fluxai_has_loop_${ID}:
+    StrCpy $R2 $CMDLINE $R3 $R1
+    StrCmp $R2 "" fluxai_has_done_${ID}
+    StrCmp $R2 "${NEEDLE}" 0 +3
+      StrCpy $R0 1
+      Goto fluxai_has_done_${ID}
+    IntOp $R1 $R1 + 1
+    Goto fluxai_has_loop_${ID}
+  fluxai_has_done_${ID}:
+  Pop $R3
+  Pop $R2
+  Pop $R1
+!macroend
+
+; Uninstalling leaves the farm's data in Docker and the farm folder (2026-12-04): say so, and where to remove it.
+; Only when a person uninstalls: never in a silent, passive or update run (the updater and the old-"Flux" cleanup
+; above run uninstallers that way), so no update ever waits on this box. Nothing is run here, docker least of all.
+!macro NSIS_HOOK_PREUNINSTALL
+  Push $R0
+  IfSilent fluxai_un_note_done
+  !insertmacro FLUXAI_CMDLINE_HAS "/UPDATE" upd
+  StrCmp $R0 1 fluxai_un_note_done
+  !insertmacro FLUXAI_CMDLINE_HAS " /P" pas
+  StrCmp $R0 1 fluxai_un_note_done
+    MessageBox MB_OK|MB_ICONINFORMATION "Flux AI's farm data (in Docker and the farm folder) is kept.$\r$\n$\r$\nTo remove it, use 'Remove Flux AI Data...' in the tray before uninstalling." /SD IDOK
+  fluxai_un_note_done:
+  Pop $R0
+!macroend
