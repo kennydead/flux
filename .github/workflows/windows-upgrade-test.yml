@@ -35,6 +35,15 @@ jobs:
         shell: bash
         run: npx tauri build --bundles ${{ matrix.kind }} --config '{"bundle":{"createUpdaterArtifacts":false},"build":{"beforeBuildCommand":""}}'
 
+      # A test installer the owner can try on a real Windows computer before a release (2026-12-04).
+      - name: Keep the setup.exe for manual testing
+        if: matrix.kind == 'nsis'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-ai-windows-test-setup
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 7
+
       - name: Download Flux 0.5.8
         shell: bash
         env:
