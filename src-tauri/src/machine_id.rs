@@ -71,6 +71,27 @@ pub fn write_machine_file() {
     }
 }
 
+/// This app's version (tauri.conf.json), set once at start; Cargo's package version is not the app's.
+static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_app_version(v: String) {
+    let _ = APP_VERSION.set(v);
+}
+
+/// Write `logs/flux-app-version` for the farm (2026-12-03): it sends it with its licence check-in, so the
+/// website admin shows "farm X · app Y" per computer — the two can differ for a while after an update.
+pub fn write_app_version_file() {
+    let Some(v) = APP_VERSION.get() else { return };
+    let logs = crate::farm_dir().join("logs");
+    if std::fs::create_dir_all(&logs).is_err() {
+        return;
+    }
+    let tmp = logs.join("flux-app-version.tmp");
+    if std::fs::write(&tmp, v).is_ok() {
+        let _ = std::fs::rename(&tmp, logs.join("flux-app-version"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
