@@ -12,6 +12,7 @@
 
 use crate::{docker_command, farm_dir, FARM_PROJECT, LEGACY_PROJECT};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// One container as `docker inspect` describes it (only what the selection needs).
 #[derive(Debug, Clone, Default)]
@@ -122,69 +123,113 @@ pub fn parse_inspect(json: &str) -> Vec<ContainerInfo> {
         .collect()
 }
 
+/// Run a docker command for at most `limit`: a hung Docker Desktop must not leave Stop / Quit spinning forever
+/// (audit 2026-12-04). None = it could not start or was cut off.
+fn capped(mut cmd: std::process::Command, limit: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
+/// A docker call (capped at `secs`).
+fn docker(args: &[&str], secs: u64) -> Option<std::process::Output> {
+    let mut cmd = docker_command();
+    cmd.args(args);
+    capped(cmd, Duration::from_secs(secs))
+}
+
 fn lines_of(args: &[&str]) -> Vec<String> {
-    docker_command()
-        .args(args)
-        .output()
-        .ok()
+    docker(args, 30)
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
         .unwrap_or_default()
 }
 
+/// `docker <verb...> <ids>` in chunks (a very long command line fails on Windows).
+fn each_chunk(verb: &[&str], ids: &[String], secs: u64) {
+    for chunk in ids.chunks(100) {
+        let mut args: Vec<&str> = verb.to_vec();
+        args.extend(chunk.iter().map(String::as_str));
+        let _ = docker(&args, secs);
+    }
+}
+
 /// Every container on this computer that belongs to the farm (any state).
 pub fn farm_containers() -> Vec<ContainerInfo> {
     let ids = lines_of(&["ps", "-aq", "--no-trunc"]);
-    if ids.is_empty() {
-        return vec![];
-    }
     let mut out = Vec::new();
-    // In chunks: a very long command line fails on Windows. A container gone meanwhile makes inspect exit 1
-    // while it still prints the others, so stdout is read whatever the status.
+    // A container gone meanwhile makes inspect exit 1 while it still prints the others, so stdout is read
+    // whatever the status.
     for chunk in ids.chunks(100) {
-        if let Ok(o) = docker_command().arg("inspect").args(chunk).output() {
+        let mut args = vec!["inspect"];
+        args.extend(chunk.iter().map(String::as_str));
+        if let Some(o) = docker(&args, 30) {
             out.extend(parse_inspect(&String::from_utf8_lossy(&o.stdout)).into_iter().filter(is_farm_container));
         }
     }
     out
 }
 
-fn stop(ids: &[String], timeout_secs: u32) {
-    if ids.is_empty() {
-        return;
-    }
-    let t = timeout_secs.to_string();
-    for chunk in ids.chunks(100) {
-        let _ = docker_command().args(["stop", "-t", &t]).args(chunk).output();
-    }
+/// The containers the backend started (not the dashboard's compose services) — removed, not only stopped, see
+/// stop_everything.
+pub fn spawned_ids(cs: &[ContainerInfo]) -> Vec<String> {
+    cs.iter().filter(|c| !is_stack_service(c)).map(|c| c.id.clone()).collect()
 }
 
-fn running_ids(cs: &[ContainerInfo], include_stack: bool) -> Vec<String> {
-    cs.iter().filter(|c| c.running && (include_stack || !is_stack_service(c))).map(|c| c.id.clone()).collect()
+fn running_ids(cs: &[ContainerInfo]) -> Vec<String> {
+    cs.iter().filter(|c| c.running).map(|c| c.id.clone()).collect()
 }
 
 /// Stop everything the farm started, gently: first the containers its backend started (a normal `docker stop`,
 /// so an agent can still hand its task back to the running backend), then the dashboard stack itself (both
-/// names), then whatever the backend started in between. Containers are stopped, not removed: the farm reuses
-/// its login helper and sessions on the next start (2026-12-04).
+/// names), then whatever the backend started in between (2026-12-04).
+///
+/// The backend's containers are REMOVED after stopping (audit 2026-12-04): `compose down` deletes the farm's
+/// network, and a stopped login helper or session kept the old network's id — on the next start it could not
+/// start again ("network not found") and its name was taken, so the Claude login and reused Vibe / planning
+/// sessions were dead after every Stop / Quit. The farm makes them anew; their work folders are on the host and
+/// the conversations in the farm's volumes.
 pub fn stop_everything() {
     let compose_file = farm_dir().join("docker-compose.yml").to_string_lossy().into_owned();
-    stop(&running_ids(&farm_containers(), false), 10);
-    let _ = docker_command().args(["compose", "-p", FARM_PROJECT, "-f", &compose_file, "down"]).current_dir(farm_dir()).output();
-    crate::legacy_down(&compose_file);
-    stop(&running_ids(&farm_containers(), true), 5);
-}
-
-/// Remove (after stopping) the farm's containers that use the given volumes, so the volumes can be deleted.
-pub fn remove_containers_using(volumes: &[String]) {
-    let ids: Vec<String> = farm_containers()
-        .into_iter()
-        .filter(|c| c.volumes.iter().any(|v| volumes.contains(v)))
-        .map(|c| c.id)
-        .collect();
-    for chunk in ids.chunks(100) {
-        let _ = docker_command().args(["rm", "-f"]).args(chunk).output();
+    let spawned: Vec<ContainerInfo> = farm_containers().into_iter().filter(|c| !is_stack_service(c)).collect();
+    each_chunk(&["stop", "-t", "10"], &running_ids(&spawned), 40);
+    each_chunk(&["rm", "-f"], &spawned_ids(&spawned), 30);
+    let mut down = docker_command();
+    down.args(["compose", "-p", FARM_PROJECT, "-f", &compose_file, "down"]);
+    if farm_dir().is_dir() {
+        down.current_dir(farm_dir());
     }
+    let _ = capped(down, Duration::from_secs(60));
+    crate::legacy_down(&compose_file);
+    // Started meanwhile: stop the stack's, remove the backend's.
+    let left = farm_containers();
+    each_chunk(&["stop", "-t", "5"], &running_ids(&left), 30);
+    each_chunk(&["rm", "-f"], &spawned_ids(&left), 30);
 }
 
 /// What "Remove Flux AI Data…" could not delete (shown to the user; empty = all gone).
@@ -200,16 +245,14 @@ pub fn remove_all_data() -> RemoveReport {
 
     // Containers with their anonymous volumes (-v: preview databases).
     let ids: Vec<String> = farm_containers().into_iter().map(|c| c.id).collect();
-    for chunk in ids.chunks(100) {
-        let _ = docker_command().args(["rm", "-f", "-v"]).args(chunk).output();
-    }
+    each_chunk(&["rm", "-f", "-v"], &ids, 60);
     if !farm_containers().is_empty() {
         report.left.push("some of the farm's containers".into());
     }
 
     let volumes: Vec<String> = lines_of(&["volume", "ls", "-q"]).into_iter().filter(|v| is_farm_volume(v)).collect();
     for v in &volumes {
-        let _ = docker_command().args(["volume", "rm", "-f", v]).output();
+        let _ = docker(&["volume", "rm", "-f", v], 60);
     }
     let still: Vec<String> = lines_of(&["volume", "ls", "-q"]).into_iter().filter(|v| is_farm_volume(v)).collect();
     if !still.is_empty() {
@@ -217,23 +260,19 @@ pub fn remove_all_data() -> RemoveReport {
     }
 
     for n in lines_of(&["network", "ls", "--format", "{{.Name}}"]).into_iter().filter(|n| is_farm_network(n)) {
-        let _ = docker_command().args(["network", "rm", &n]).output();
+        let _ = docker(&["network", "rm", &n], 30);
     }
 
-    // By tag, and untagged leftovers of our repositories by id.
-    let mut refs: Vec<String> = Vec::new();
-    for line in lines_of(&["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}"]) {
-        let mut parts = line.split('\t');
-        let (Some(repo), Some(tag), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if !is_farm_image(repo) {
-            continue;
-        }
-        refs.push(if tag == "<none>" { id.to_string() } else { format!("{repo}:{tag}") });
-    }
+    let mut refs: Vec<String> = lines_of(&["images", "--digests", "--format", "{{.Repository}}\t{{.Tag}}\t{{.Digest}}"])
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            image_ref_to_remove(parts.next()?, parts.next()?, parts.next().unwrap_or("<none>"))
+        })
+        .collect();
+    refs.sort();
     refs.dedup();
-    for chunk in refs.chunks(50) {
-        let _ = docker_command().args(["rmi", "-f"]).args(chunk).output();
-    }
+    each_chunk(&["rmi", "-f"], &refs, 120);
     if lines_of(&["images", "--format", "{{.Repository}}"]).iter().any(|r| is_farm_image(r)) {
         report.left.push("some of the farm's images (another program may be using them)".into());
     }
@@ -245,6 +284,18 @@ pub fn remove_all_data() -> RemoveReport {
         }
     }
     report
+}
+
+/// What to `docker rmi` for one `docker images` row: our repository by tag, or an untagged one by repo@digest —
+/// never by image id, which would also drop a user's own tag on the same image (audit 2026-12-04). None = keep.
+pub fn image_ref_to_remove(repo: &str, tag: &str, digest: &str) -> Option<String> {
+    if !is_farm_image(repo) {
+        return None;
+    }
+    if tag != "<none>" && !tag.is_empty() {
+        return Some(format!("{repo}:{tag}"));
+    }
+    (digest.starts_with("sha256:")).then(|| format!("{repo}@{digest}"))
 }
 
 /// Only ever delete `<home>/farm` itself: an absolute path named "farm" directly in the user's home.
@@ -407,6 +458,45 @@ mod tests {
         }
         for i in ["postgres", "docker", "ghcr.io/someone/agent", "registry.flux-ai.si/other/x", "myagentfarm-x"] {
             assert!(!is_farm_image(i), "{i}");
+        }
+    }
+
+    #[test]
+    fn images_go_by_tag_or_digest_never_by_id() {
+        assert_eq!(image_ref_to_remove("agentfarm-coder", "latest", "<none>").as_deref(), Some("agentfarm-coder:latest"));
+        assert_eq!(
+            image_ref_to_remove("registry.flux-ai.si/flux-ai-si/agent", "<none>", "sha256:ab12").as_deref(),
+            Some("registry.flux-ai.si/flux-ai-si/agent@sha256:ab12")
+        );
+        assert_eq!(image_ref_to_remove("agentfarm-coder", "<none>", "<none>"), None);
+        assert_eq!(image_ref_to_remove("postgres", "16-alpine", "sha256:ab12"), None);
+        assert_eq!(image_ref_to_remove("<none>", "<none>", "<none>"), None);
+    }
+
+    #[test]
+    fn only_the_backends_containers_are_removed_on_stop() {
+        let cs = [
+            c("agentfarm-dashboard-db-1", &[("com.docker.compose.project", "agentfarm"), ("com.docker.compose.service", "dashboard-db")], &["agentfarm_db"], &[]),
+            c("farm-auth", &[], &["agentfarm_default"], &["agentfarm_claude-home"]),
+            c("live-x", &[], &["agentfarm_default"], &[]),
+            c("farmrun0123456789-web-1", &[("com.docker.compose.project", "farmrun0123456789"), ("com.docker.compose.service", "web")], &[], &[]),
+        ];
+        assert_eq!(spawned_ids(&cs), vec!["farm-auth", "live-x", "farmrun0123456789-web-1"]);
+    }
+
+    #[test]
+    fn a_hung_command_is_cut_off() {
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("5");
+            let t = Instant::now();
+            assert!(capped(cmd, Duration::from_millis(200)).is_none());
+            assert!(t.elapsed() < Duration::from_secs(3));
+            let mut ok = std::process::Command::new("echo");
+            ok.arg("hi");
+            let o = capped(ok, Duration::from_secs(5)).expect("echo runs");
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
         }
     }
 

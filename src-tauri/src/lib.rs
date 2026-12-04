@@ -838,8 +838,17 @@ async fn run_docker_compose(sub_args: Vec<String>) -> Result<String, String> {
 #[tauri::command]
 async fn stop_farm() -> Result<(), String> {
     keep_awake::set_farm_running(false);
-    tauri::async_runtime::spawn_blocking(farm_cleanup::stop_everything).await.map_err(|e| e.to_string())?;
+    with_time_limit(STOP_LIMIT, farm_cleanup::stop_everything).await;
     Ok(())
+}
+
+/// How long Stop / Quit / Reset wait for Docker at most (audit 2026-12-04): a hung Docker Desktop left Quit
+/// spinning forever. Each docker call is capped too (farm_cleanup::capped).
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run blocking work for at most `limit`; false = cut off (the work goes on in the background, ignored).
+async fn with_time_limit<F: FnOnce() + Send + 'static>(limit: std::time::Duration, f: F) -> bool {
+    matches!(tokio::time::timeout(limit, tauri::async_runtime::spawn_blocking(f)).await, Ok(Ok(())))
 }
 
 #[tauri::command]
@@ -851,14 +860,13 @@ async fn reset_setup() -> Result<(), String> {
     let _ = std::fs::remove_file(farm.join("logs").join("license_key.txt"));
     registry::forget();
 
-    // Stop everything, then remove the Claude login volume. The containers that use it (login helper,
-    // sessions) are removed first — a stopped container still holds its volume (2026-12-04); the farm makes
-    // new ones on its next start.
-    let _ = tauri::async_runtime::spawn_blocking(move || {
+    // Stop everything (this also removes the login helper and sessions that held the volume, 2026-12-04),
+    // then remove the Claude login volume.
+    let _ = with_time_limit(STOP_LIMIT, move || {
         farm_cleanup::stop_everything();
-        let vols = [format!("{FARM_PROJECT}_claude-home"), format!("{LEGACY_PROJECT}_claude-home")];
-        farm_cleanup::remove_containers_using(&vols);
-        let _ = docker_command().args(["volume", "rm", "-f", &vols[0], &vols[1]]).output();
+        let _ = docker_command()
+            .args(["volume", "rm", "-f", &format!("{FARM_PROJECT}_claude-home"), &format!("{LEGACY_PROJECT}_claude-home")])
+            .output();
     }).await;
 
     Ok(())
@@ -867,14 +875,85 @@ async fn reset_setup() -> Result<(), String> {
 #[tauri::command]
 async fn confirm_quit(app: AppHandle) {
     keep_awake::set_farm_running(false);
-    let _ = tauri::async_runtime::spawn_blocking(farm_cleanup::stop_everything).await;
+    with_time_limit(STOP_LIMIT, farm_cleanup::stop_everything).await;
     app.exit(0);
 }
 
-/// Can "Remove Flux AI Data…" give this computer's license seat back? Only through the running farm.
+/// Does the farm accept its access code for owner actions? Only with its dashboard login off — with the login on,
+/// the code gets 401 (audit 2026-12-04). Pure: the GET /auth/config answer.
+fn owner_code_accepted(auth_config: &serde_json::Value) -> bool {
+    auth_config.get("auth_enabled").and_then(|v| v.as_bool()) == Some(false)
+}
+
+/// A GET to the running farm's backend with its access code.
+fn farm_get_json(path: &str, secs: u64) -> Option<serde_json::Value> {
+    let code = farm_access_code()?;
+    local_get(&format!("http://127.0.0.1:8090{path}"), std::time::Duration::from_secs(secs))
+        .set("Authorization", &format!("Bearer {code}"))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()
+}
+
+/// Can "Remove Flux AI Data…" act through the farm (seat release, unsaved Vibe work)? "ok", "login_on" (the
+/// farm refuses Flux AI's access code: free the seat in the dashboard first) or "not_running".
+fn farm_owner_access_blocking() -> &'static str {
+    if farm_access_code().is_none() {
+        return "not_running";
+    }
+    match farm_get_json("/auth/config", 3) {
+        None => "not_running",
+        Some(cfg) if owner_code_accepted(&cfg) => "ok",
+        Some(_) => "login_on",
+    }
+}
+
 #[tauri::command]
-async fn seat_release_possible() -> bool {
-    farm_access_code().is_some() && check_dashboard_health().await
+async fn seat_release_possible() -> String {
+    tauri::async_runtime::spawn_blocking(farm_owner_access_blocking).await.unwrap_or("not_running").to_string()
+}
+
+/// One line for an open Vibe code session whose work is not pushed yet (None = nothing would be lost).
+/// `git_state` None = the farm could not check it.
+fn unsaved_work_line(session: &serde_json::Value, git_state: Option<&serde_json::Value>) -> Option<String> {
+    let project = session.get("project_name").and_then(|v| v.as_str()).unwrap_or("A project");
+    let branch = session.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+    let label = if branch.is_empty() { project.to_string() } else { format!("{project} ({branch})") };
+    let Some(g) = git_state else { return Some(format!("{label}: could not check for unsaved changes")) };
+    let files = g.get("uncommitted_files").and_then(|v| v.as_u64()).unwrap_or(0);
+    let commits = g.get("unpushed_commits").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(format!("{files} changed file{}", if files == 1 { "" } else { "s" }));
+    }
+    if commits > 0 {
+        parts.push(format!("{commits} commit{} not pushed", if commits == 1 { "" } else { "s" }));
+    }
+    (!parts.is_empty()).then(|| format!("{label}: {}", parts.join(", ")))
+}
+
+/// Open Vibe code sessions with work that "Remove Flux AI Data…" would delete (2026-12-04): the farm's
+/// GET /live-sessions and each one's git-state. Empty when the farm can't tell (not running, login on).
+#[tauri::command]
+async fn vibe_unsaved_work() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if farm_owner_access_blocking() != "ok" {
+            return vec![];
+        }
+        let Some(serde_json::Value::Array(sessions)) = farm_get_json("/live-sessions", 5) else { return vec![] };
+        sessions
+            .iter()
+            .take(20)
+            .filter_map(|s| {
+                let id = s.get("id")?.as_str()?;
+                let state = farm_get_json(&format!("/live-sessions/{id}/git-state"), 20);
+                unsaved_work_line(s, state.as_ref())
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[derive(serde::Serialize)]
@@ -906,7 +985,7 @@ fn release_seat_blocking() -> bool {
 async fn remove_farm_data(release_seat: bool) -> Result<RemoveDataResult, String> {
     keep_awake::set_farm_running(false);
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let seat = if release_seat && farm_access_code().is_some() {
+        let seat = if release_seat && farm_owner_access_blocking() == "ok" {
             if release_seat_blocking() { "released" } else { "not_released" }
         } else {
             "skipped"
@@ -1648,6 +1727,7 @@ pub fn run() {
             confirm_quit,
             seat_release_possible,
             remove_farm_data,
+            vibe_unsaved_work,
             get_farm_version,
             check_for_update,
             desktop_notify,
@@ -1747,6 +1827,23 @@ mod bridge_tests {
         assert_eq!(route("POST", "/update-status", DASH, JSON, None).unwrap_err().0, 405);
         assert_eq!(route("POST", "/open-discuss", DASH, JSON, Some("s3cret")).unwrap_err().0, 404);
         assert_eq!(route("GET", "/", None, None, None).unwrap_err().0, 404);
+    }
+
+    #[test]
+    fn owner_code_only_with_the_login_off() {
+        assert!(owner_code_accepted(&serde_json::json!({"auth_enabled": false, "access_code_required": true})));
+        assert!(!owner_code_accepted(&serde_json::json!({"auth_enabled": true})));
+        assert!(!owner_code_accepted(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn unsaved_vibe_work_is_named() {
+        let s = serde_json::json!({"id": "1", "project_name": "Shop", "branch": "vibe/x"});
+        let clean = serde_json::json!({"uncommitted_files": 0, "unpushed_commits": 0});
+        assert_eq!(unsaved_work_line(&s, Some(&clean)), None);
+        let dirty = serde_json::json!({"uncommitted_files": 1, "unpushed_commits": 3});
+        assert_eq!(unsaved_work_line(&s, Some(&dirty)).as_deref(), Some("Shop (vibe/x): 1 changed file, 3 commits not pushed"));
+        assert_eq!(unsaved_work_line(&s, None).as_deref(), Some("Shop (vibe/x): could not check for unsaved changes"));
     }
 
     #[test]

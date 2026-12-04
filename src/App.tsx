@@ -37,7 +37,9 @@ export default function App() {
   const [quitting, setQuitting] = useState(false);
   // Tray → "Remove Flux AI Data…" (2026-12-04): delete the farm's data before uninstalling.
   const [removePhase, setRemovePhase] = useState<"closed" | "confirm" | "removing" | "done">("closed");
-  const [seatPossible, setSeatPossible] = useState(false);
+  // "ok" = the farm runs and accepts Flux AI's access code; "login_on" = its dashboard login refuses it.
+  const [seatAccess, setSeatAccess] = useState<"ok" | "login_on" | "not_running">("not_running");
+  const [unsavedVibe, setUnsavedVibe] = useState<string[]>([]);
   const [releaseSeat, setReleaseSeat] = useState(true);
   const [removeResult, setRemoveResult] = useState<RemoveDataResult | null>(null);
   const [farmDir, setFarmDir] = useState("");
@@ -147,9 +149,14 @@ export default function App() {
     const unlisten = listen("remove-data-requested", async () => {
       setRemoveResult(null);
       setReleaseSeat(true);
+      setUnsavedVibe([]);
+      setSeatAccess("not_running");
       setRemovePhase("confirm");
       setFarmDir(await invoke<string>("get_farm_dir").catch(() => ""));
-      setSeatPossible(await invoke<boolean>("seat_release_possible").catch(() => false));
+      const access = await invoke<"ok" | "login_on" | "not_running">("seat_release_possible").catch(() => "not_running" as const);
+      setSeatAccess(access);
+      // Name open Vibe code sessions whose work isn't pushed yet (asks the farm; can take a few seconds).
+      if (access === "ok") setUnsavedVibe(await invoke<string[]>("vibe_unsaved_work").catch(() => []));
     });
     return () => { unlisten.then((f) => f()); };
   }, []);
@@ -157,7 +164,7 @@ export default function App() {
   async function doRemoveData() {
     setRemovePhase("removing");
     try {
-      setRemoveResult(await invoke<RemoveDataResult>("remove_farm_data", { releaseSeat: seatPossible && releaseSeat }));
+      setRemoveResult(await invoke<RemoveDataResult>("remove_farm_data", { releaseSeat: seatAccess === "ok" && releaseSeat }));
     } catch (e) {
       setRemoveResult({ seat: "skipped", left: [String(e)] });
     }
@@ -363,11 +370,25 @@ export default function App() {
                   <strong>Your code is not deleted</strong> — it lives in your repositories. Only changes in a
                   Vibe code session that were never pushed are lost.
                 </p>
-                {seatPossible ? (
+                {unsavedVibe.length > 0 && (
+                  <>
+                    <p><strong>These Vibe code sessions have work that isn't pushed yet</strong> — push it first or it's lost:</p>
+                    <ul className="remove-data-list">
+                      {unsavedVibe.map((l) => <li key={l}>{l}</li>)}
+                    </ul>
+                  </>
+                )}
+                {seatAccess === "ok" ? (
                   <label className="remove-data-check">
                     <input type="checkbox" checked={releaseSeat} onChange={(e) => setReleaseSeat(e.target.checked)} />
                     <span>Give this computer's license seat back first, so you can use Flux AI on another computer</span>
                   </label>
+                ) : seatAccess === "login_on" ? (
+                  <p>
+                    Your dashboard has its login switched on, so Flux AI can't give this computer's license seat back
+                    from here. To free the seat, give it back in the dashboard's Settings first, or free it later from
+                    another computer.
+                  </p>
                 ) : (
                   <p>
                     The farm isn't running, so this computer keeps its license seat. To free it, start the farm and
