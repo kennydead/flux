@@ -136,14 +136,24 @@ fn get_farm_dir() -> String {
 // The farm listens on 127.0.0.1 only. Asked as "localhost", Windows tries ::1 first, where nothing answers until the
 // 3-second timeout — every check failed and the start stopped at "Ready" (owner's Windows laptop, 2026-12-01).
 const FARM_FRONTEND_URL: &str = "http://127.0.0.1:5174";
+
+/// Requests to the farm on this computer. ureq's own connect timeout is 30 s and overrides a request's
+/// .timeout(); on Windows a connection to these ports can hang instead of being refused, so every start
+/// waited ~31 s on "is a farm running?" (owner's Windows, 2026-12-04). Connect within 1 s, answer within `total`.
+fn local_get(url: &str, total: std::time::Duration) -> ureq::Request {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(1))
+        .timeout(total)
+        .build()
+        .get(url)
+}
 const FARM_HEALTH_URL: &str = "http://127.0.0.1:8090/health";
 
 #[tauri::command]
 async fn check_farm_running() -> bool {
     // Check the frontend (5174) — what the iframe actually loads
     tauri::async_runtime::spawn_blocking(|| {
-        ureq::get(FARM_FRONTEND_URL)
-            .timeout(std::time::Duration::from_secs(3))
+        local_get(FARM_FRONTEND_URL, std::time::Duration::from_secs(3))
             .call()
             .map(|r| r.status() == 200)
             .unwrap_or(false)
@@ -155,8 +165,7 @@ async fn check_farm_running() -> bool {
 #[tauri::command]
 async fn check_dashboard_health() -> bool {
     tauri::async_runtime::spawn_blocking(|| {
-        ureq::get(FARM_HEALTH_URL)
-            .timeout(std::time::Duration::from_secs(3))
+        local_get(FARM_HEALTH_URL, std::time::Duration::from_secs(3))
             .call()
             .map(|r| r.status() == 200)
             .unwrap_or(false)
@@ -550,7 +559,7 @@ fn update_safety() -> UpdateSafety {
     // an error or garbage means "not sure" and is NOT safe — retry later (audit 2026-10-15: one slow
     // answer used to let a deferred update recreate the farm in the middle of work).
     let unsure = UpdateSafety { safe: false, known: false, reasons: vec![] };
-    let resp = match ureq::get(UPDATE_SAFETY_URL).timeout(std::time::Duration::from_secs(5)).call() {
+    let resp = match local_get(UPDATE_SAFETY_URL, std::time::Duration::from_secs(5)).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => return UpdateSafety { safe: true, known: false, reasons: vec![] },
         Err(_) => return unsure,
